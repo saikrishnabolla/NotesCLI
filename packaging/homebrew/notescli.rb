@@ -1,8 +1,8 @@
 class Notescli < Formula
   desc "CLI and MCP server for Apple Notes"
   homepage "https://github.com/saikrishnabolla/NotesCLI"
-  url "https://github.com/saikrishnabolla/NotesCLI/releases/download/v1.1.16/notescli-1.1.16-macos-universal.tar.gz"
-  sha256 "c974118197c8374f0031a3b338dc2aa7f08c5d08f7ab69dc516da9406f6409ac"
+  url "https://github.com/saikrishnabolla/NotesCLI/releases/download/v1.1.17/notescli-1.1.17-macos-universal.tar.gz"
+  sha256 "dbeb16c3fc34c1fd515666585381cbc1179e873eca975db583ce8dc126fedc88"
   license "MIT"
 
   depends_on macos: :sonoma
@@ -15,7 +15,7 @@ class Notescli < Formula
   def caveats
     <<~EOS
       Run `notescli onboard` after installation or upgrade. It installs Notes CLI.app
-      in ~/Applications, starts it, and resumes permission setup.
+      in /Applications, starts it, and resumes permission setup.
     EOS
   end
 

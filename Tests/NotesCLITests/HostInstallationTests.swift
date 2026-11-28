@@ -4,6 +4,19 @@ import XCTest
 @testable import notescli
 
 final class HostInstallationTests: XCTestCase {
+    func testBundledAgentUsesAppRelativeExecutableAndDistinctLabel() throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let file = package.appendingPathComponent("packaging/macos/\(HostAppService.plistName)")
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+        XCTAssertEqual(plist["Label"] as? String, HostAppService.label)
+        XCTAssertNotEqual(HostAppService.label, HostAppService.legacyLabel)
+        XCTAssertEqual(plist["BundleProgram"] as? String, NotesCLIApplication.mainPath)
+        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["Notes CLI", "__host-daemon"])
+        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
+        XCTAssertEqual(plist["KeepAlive"] as? Bool, true)
+    }
+
     func testLiteralBodySearchFlagsDoNotBypassTheHost() {
         let environment = ["NOTESCLI_CAPABILITY_HOST": "force"]
         for query in ["--help", "-h", "--version", "--backend=fake"] {

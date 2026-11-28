@@ -20,12 +20,11 @@ After `brew upgrade notescli`, run `notescli onboard` to update Notes CLI.app an
 Download the `.tar.gz` file and its `.sha256` file from the same release. Check the archive, then install it on your `PATH`:
 
 ```bash
-grep 'tar.gz$' notescli-1.1.16-macos-universal.sha256 | shasum -a 256 -c -
-tar -xzf notescli-1.1.16-macos-universal.tar.gz
-mkdir -p "$HOME/.local/bin" "$HOME/Applications"
+grep 'tar.gz$' notescli-1.1.17-macos-universal.sha256 | shasum -a 256 -c -
+tar -xzf notescli-1.1.17-macos-universal.tar.gz
+./notescli onboard
+mkdir -p "$HOME/.local/bin"
 install -m 755 notescli "$HOME/.local/bin/notescli"
-ditto "Notes CLI.app" "$HOME/Applications/Notes CLI.app"
-"$HOME/.local/bin/notescli" onboard
 ```
 
 ## Source build

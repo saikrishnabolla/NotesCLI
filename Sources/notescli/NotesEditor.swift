@@ -117,7 +117,7 @@ struct EditorCommand: ParsableCommand {
     func run(settingsStore: EditorSettingsStore, updateCheck: () throws -> String? = EditorUpdates.checkFromCLI,
              accessibilityGuide: () throws -> Void = {
                  try ClipboardCopy.requireLocalSession()
-                 PermissionGuide.openEditorAccessibility()
+                 _ = PermissionGuide.showEditorAccessibility(interactive: isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1)
              }) throws {
         guard [exportLogs, checkForUpdates, openAccessibility, saveSettings, showSettings, login != nil]
             .filter({ $0 }).count <= 1 else {
@@ -143,8 +143,6 @@ struct EditorCommand: ParsableCommand {
         try NotesCLIApplication.forwardEditorIfInstalled()
         do {
             let configuration = try settings(for: settingsStore).validate()
-            let lock = try EditorInstance.acquire()
-            defer { close(lock) }
             try MainActor.assumeIsolated {
                 try NotesEditorToolbar.run(configuration.controls, typing: configuration.typing,
                                            showToolbar: configuration.showToolbar,
@@ -680,6 +678,8 @@ final class NotesEditorToolbar: NSObject, NSApplicationDelegate {
               app.activationPolicy() == .accessory || app.setActivationPolicy(.accessory) else {
             throw NotesError("editor_unavailable", "Run the editor controls in a macOS desktop session.")
         }
+        let lock = try EditorInstance.acquire()
+        defer { close(lock) }
         let toolbar = NotesEditorToolbar(controls, typing: typing, showToolbar: showToolbar, showNoteActionsBar: showNoteActionsBar,
                                          toolbarSettings: toolbarSettings)
         toolbar.hotkeys = EditorHotkeys(notes: notes, global: global, noteActions: noteActions,

@@ -4,6 +4,13 @@ import XCTest
 @testable import notescli
 
 final class EditorLoginTests: XCTestCase {
+    func testRuntimeReportsLaunchdProcessID() throws {
+        try withDirectory { path in
+            let job = makeJob(path, jobDescription: { _ in "\tstate = running\n\tpid = 1234\n" }) { _ in 1 }
+            XCTAssertEqual(job.runtime().status, .running)
+            XCTAssertEqual(job.runtime().pid, 1234)
+        }
+    }
     func testLoginStatusDoesNotConfuseRegistrationWithARunningEditor() {
         let denied = EditorLoginRuntime(jobDescription: "\tstate = not running\n\tlast exit code = 4\n\t\tstate = active\n")
         XCTAssertEqual(denied, .stopped(4))
@@ -91,6 +98,31 @@ final class EditorLoginTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: job.plist), try job.launchAgentData())
             XCTAssertNil(runtime.arguments)
             XCTAssertTrue(runtime.calls.isEmpty)
+        }
+    }
+
+    func testRelocationKeepsTheEditorChoiceAndRestoresTheOldJobOnFailure() throws {
+        try withDirectory { path in
+            let runtime = try LoginRuntime(path)
+            let old = makeJob(path, jobDescription: runtime.print, launchctl: runtime.run)
+            let new = EditorLogin(plist: old.plist, app: path.appendingPathComponent("Shared/Notes CLI.app"),
+                                  uid: getuid(), launchctl: runtime.run, jobDescription: runtime.print)
+
+            try old.relocate(to: new)
+            XCTAssertFalse(try new.isEnabled())
+            XCTAssertTrue(runtime.calls.isEmpty)
+
+            let former = try legacyData(path)
+            try former.write(to: old.plist)
+            runtime.arguments = [old.app.appendingPathComponent("Contents/Helpers/notescli").path, "editor"]
+            runtime.bootstrapFailuresRemaining = 1
+            XCTAssertThrowsError(try old.relocate(to: new))
+            XCTAssertEqual(try Data(contentsOf: old.plist), former)
+            XCTAssertTrue(try old.isEnabled())
+
+            try old.relocate(to: new)
+            XCTAssertTrue(try new.isEnabled())
+            XCTAssertEqual(runtime.arguments, [new.app.appendingPathComponent("Contents/MacOS/Notes CLI").path, "editor"])
         }
     }
 
@@ -194,10 +226,12 @@ final class EditorLoginTests: XCTestCase {
         try withDirectory { path in
             let lock = path.appendingPathComponent("editor.lock")
             let first = try EditorInstance.acquire(at: lock)
+            XCTAssertEqual(EditorInstance.readyProcessID(at: lock), getpid())
             XCTAssertThrowsError(try EditorInstance.acquire(at: lock)) {
                 XCTAssertEqual(($0 as? NotesError)?.code, "editor_already_running")
             }
             close(first)
+            XCTAssertNil(EditorInstance.readyProcessID(at: lock))
             close(try EditorInstance.acquire(at: lock))
         }
     }

@@ -15,9 +15,15 @@ public enum CapabilityHostPaths {
     }
 
     public static var socket: URL { supportDirectory.appendingPathComponent("capability-host.sock") }
-    public static var app: URL {
+    public static let sharedApp = URL(fileURLWithPath: "/Applications/Notes CLI.app", isDirectory: true)
+    public static var personalApp: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications/Notes CLI.app", isDirectory: true)
+    }
+    public static var app: URL { installedApp(shared: sharedApp, personal: personalApp) }
+    public static func installedApp(shared: URL, personal: URL,
+                                    exists: (String) -> Bool = FileManager.default.fileExists(atPath:)) -> URL {
+        !exists(shared.path) && exists(personal.path) ? personal : shared
     }
     public static var legacyApp: URL {
         FileManager.default.homeDirectoryForCurrentUser

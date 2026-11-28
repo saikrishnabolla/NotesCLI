@@ -1059,23 +1059,23 @@ struct MCPUninstall: ParsableCommand {
             }
         }
         if scope == .fullProduct {
-            let installedApps = [CapabilityHostPaths.app, CapabilityHostPaths.legacyApp].filter {
-                FileManager.default.fileExists(atPath: $0.path)
-            }
+            let installedApps = HostInstallation.installedApps
             if !installedApps.isEmpty {
                 guard installedApps.allSatisfy(HostInstallation.validSignature) else {
                     throw NotesError("uninstall_not_owned", "Refusing to remove a Notes CLI app that is not signed by the expected developer team.")
                 }
                 if dryRun {
                     for app in installedApps {
-                        actions.append(UninstallAction(kind: "app", target: app.path, status: "would_remove"))
+                        actions.append(UninstallAction(kind: "app", target: app.path,
+                            status: app == CapabilityHostPaths.sharedApp ? "kept_shared" : "would_remove"))
                     }
                     actions.append(UninstallAction(kind: "launch_agent", target: CapabilityHostPaths.launchAgent.path, status: "would_remove"))
                     actions.append(UninstallAction(kind: "socket", target: CapabilityHostPaths.socket.path, status: "would_remove"))
                 } else {
-                    try HostInstallation.uninstall()
+                    try HostInstallation.uninstall(reportSharedApp: false)
                     for app in installedApps {
-                        actions.append(UninstallAction(kind: "app", target: app.path, status: "removed"))
+                        actions.append(UninstallAction(kind: "app", target: app.path,
+                            status: app == CapabilityHostPaths.sharedApp ? "kept_shared" : "removed"))
                     }
                 }
             }
@@ -1531,17 +1531,32 @@ enum MCPConfiguration {
 
 enum PermissionGuide {
     private static let settingsArguments = ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]
+    private static let accessibilityArguments = ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
 
     static func openSettings() -> Bool { open(settingsArguments) }
 
+    static func showEditorAccessibility(interactive: Bool = true) -> Bool? {
+        let app = CapabilityHostPaths.app
+        if interactive, Thread.isMainThread, NotesCLIApplication.supportsEmbeddedEditor(at: app),
+           let result = MainActor.assumeIsolated({
+               PermissionStrip.run(app: app, mode: .accessibility, openSettings: { open(accessibilityArguments) })
+           }) {
+            return result
+        }
+        openEditorAccessibility(app: app)
+        return nil
+    }
+
     static func openEditorAccessibility(usesApp: Bool = NotesCLIApplication.supportsEmbeddedEditor(at: CapabilityHostPaths.app),
+                                        app: URL = CapabilityHostPaths.app,
                                         launch: ([String]) -> Bool = open,
                                         show: (String) -> Void = { print($0) }) {
-        if !launch(["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]) {
+        if !launch(accessibilityArguments) {
             show("In System Settings > Privacy & Security, look for Accessibility or Device Control and Data Access.")
         }
         if usesApp {
-            show("Turn on Notes CLI. If it isn’t listed, add Notes CLI.app from your Applications folder.")
+            let folder = app == CapabilityHostPaths.personalApp ? "~/Applications" : app.deletingLastPathComponent().path
+            show("Turn on Notes CLI. If it isn’t listed, click + and choose Notes CLI.app in \(folder).")
         } else {
             show("Allow the app that runs notescli, such as Terminal.")
         }
@@ -1556,14 +1571,14 @@ enum PermissionGuide {
         if !openedSettings {
             show("Open System Settings > Privacy & Security > Full Disk Access.")
         }
-        if app != nil {
+        if let app {
             show("Turn on Notes CLI in the Full Disk Access list so it can read your notes.")
             if revealedInFinder {
                 show("Don't see Notes CLI in the list? Drag it from the Finder window into the list, then turn it on.")
             } else {
                 show("""
                     Don't see Notes CLI in the list? Run this to find it, then drag it into the list:
-                      open -R "$HOME/Applications/Notes CLI.app"
+                      open -R '\(app.path.replacingOccurrences(of: "'", with: "'\\''"))'
                     """)
             }
         } else {

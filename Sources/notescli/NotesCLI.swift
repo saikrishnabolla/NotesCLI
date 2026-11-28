@@ -38,7 +38,8 @@ struct NotesCLI: ParsableCommand {
 
     static func main() {
         do {
-            if NotesCLIApplication.isMainExecutable, CommandLine.arguments.count == 1 {
+            if NotesCLIApplication.isMainExecutable,
+               CommandLine.arguments.count <= 1 || Array(CommandLine.arguments.dropFirst()) == ["__host-daemon"] {
                 CapabilityHostDaemon.run()
             }
             if try runInternalCommand() { return }
@@ -66,6 +67,11 @@ struct NotesCLI: ParsableCommand {
 
     private static func runInternalCommand() throws -> Bool {
         let arguments = CommandLine.arguments
+        if NotesCLIApplication.isMainExecutable, arguments.count == 3, arguments[1] == "__host-app-service",
+           let action = HostAppService.Action(rawValue: arguments[2]) {
+            try HostAppService.runFromApp(action)
+            return true
+        }
         guard arguments.count == 4, arguments[1] == "__legacy-drawing-read" else { return false }
         guard arguments[3].hasPrefix("/") else {
             throw NotesError("invalid_output", "The helper output path must be absolute.")
@@ -126,14 +132,20 @@ enum NotesCLIApplication {
     static let helperPath = "Contents/Helpers/notescli"
 
     static var isMainExecutable: Bool {
-        isMainExecutable(bundle: .main, invokedAs: CommandLine.arguments[0])
+        // BundleProgram launches may supply a relative or empty argv[0]. Ask the
+        // kernel for the executable so the nested CLI still cannot act as the app.
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let count = proc_pidpath(getpid(), &path, UInt32(path.count))
+        guard count > 0 else { return false }
+        let processPath = FileManager.default.string(withFileSystemRepresentation: path, length: Int(count))
+        return isMainExecutable(bundle: .main, processPath: processPath)
     }
 
-    static func isMainExecutable(bundle: Bundle, invokedAs: String) -> Bool {
+    static func isMainExecutable(bundle: Bundle, processPath: String) -> Bool {
         guard bundle.bundleIdentifier == identifier, bundle.bundleURL.pathExtension == "app",
               let executable = bundle.executableURL else { return false }
         let main = bundle.bundleURL.appendingPathComponent(mainPath).resolvingSymlinksInPath()
-        return executable.resolvingSymlinksInPath() == main && URL(fileURLWithPath: invokedAs).resolvingSymlinksInPath() == main
+        return executable.resolvingSymlinksInPath() == main && URL(fileURLWithPath: processPath).resolvingSymlinksInPath() == main
     }
 
     // Subprocesses that talk to the host use the signed CLI identity, not the app's identity.

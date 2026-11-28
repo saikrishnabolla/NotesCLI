@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${NOTESCLI_VERSION:-1.1.16}"
+VERSION="${NOTESCLI_VERSION:-1.1.17}"
 IDENTITY="${NOTESCLI_SIGNING_IDENTITY:-Developer ID Application: Sai Krishna Bolla (GXKRUPGJVF)}"
 INFO_PLIST="$ROOT/packaging/macos/Info.plist"
 HOST_INFO_PLIST="$ROOT/packaging/macos/CapabilityHost-Info.plist"
@@ -41,7 +41,10 @@ cp "$INFO_PLIST" "$RELEASE_INFO_PLIST"
 HOST_APP="$STAGING/Notes CLI.app"
 HOST_EXECUTABLE="$HOST_APP/Contents/MacOS/Notes CLI"
 HOST_IDENTIFIER="com.saikrishnabolla.notescli.capability-host"
-mkdir -p "$HOST_APP/Contents/MacOS" "$HOST_APP/Contents/Helpers" "$HOST_APP/Contents/Resources"
+AGENT_PLIST="com.saikrishnabolla.notescli.background.plist"
+mkdir -p "$HOST_APP/Contents/MacOS" "$HOST_APP/Contents/Helpers" "$HOST_APP/Contents/Resources" "$HOST_APP/Contents/Library/LaunchAgents"
+plutil -lint "$ROOT/packaging/macos/$AGENT_PLIST"
+cp "$ROOT/packaging/macos/$AGENT_PLIST" "$HOST_APP/Contents/Library/LaunchAgents/$AGENT_PLIST"
 cp "$HOST_INFO_PLIST" "$HOST_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$HOST_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$HOST_APP/Contents/Info.plist"
@@ -215,6 +218,7 @@ for EXTRACTED in "$ZIP_VERIFY" "$TAR_VERIFY"; do
     codesign --verify --deep --strict --verbose=4 "$EXTRACTED/Notes CLI.app"
     verify_bundle_names "$EXTRACTED/Notes CLI.app/Contents/Info.plist"
     verify_editor_marker "$EXTRACTED/Notes CLI.app/Contents/Info.plist"
+    cmp "$ROOT/packaging/macos/$AGENT_PLIST" "$EXTRACTED/Notes CLI.app/Contents/Library/LaunchAgents/$AGENT_PLIST"
     [[ "$(plutil -extract CFBundleIconFile raw "$EXTRACTED/Notes CLI.app/Contents/Info.plist")" == "AppIcon" ]]
     [[ "$(plutil -extract CFBundleIconName raw "$EXTRACTED/Notes CLI.app/Contents/Info.plist")" == "AppIcon" ]]
     [[ -s "$EXTRACTED/Notes CLI.app/Contents/Resources/AppIcon.icns" ]]

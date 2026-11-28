@@ -57,13 +57,17 @@ enum OnboardingStore {
 }
 
 enum Onboarding {
+    private static func hostSource(options: GlobalOptions) -> URL? {
+        guard (options.backend ?? ProcessInfo.processInfo.environment["NOTESCLI_BACKEND"]) != "fake" else { return nil }
+        return HostInstallation.sourceApp
+    }
+
     static func run(options: GlobalOptions, checkOnly: Bool, skipPermissionGuide: Bool = false) throws -> OnboardingReport {
         if checkOnly { return try report(options: options, checkOnly: true) }
 
         var state = try OnboardingStore.load()
-        let app = CapabilityHostPaths.app
-        let hostSource = HostInstallation.sourceApp
-        var hostInstalled = hostSource != nil && HostInstallation.isCurrentInstall
+        let hostSource = hostSource(options: options)
+        var hostInstalled = hostSource != nil && currentHostInstall
         var hostReady = hostInstalled && CapabilityHostClient.isAvailable()
         if hostSource != nil {
             if !hostInstalled || !hostReady {
@@ -73,9 +77,9 @@ enum Onboarding {
             }
             state.steps["host-install"] = "complete"
             state.steps["host-ready"] = "complete"
-            try InstallManifest.recordFile(CapabilityHostPaths.launchAgent, category: .runtime)
             try OnboardingStore.save(state)
         }
+        let app = CapabilityHostPaths.app
         var status = statusReport(options: options, checkOnly: false, hostAvailable: hostSource != nil,
                                   hostInstalled: hostInstalled, hostReady: hostReady)
         if !skipPermissionGuide && status.needsFullDiskAccess {
@@ -105,15 +109,43 @@ enum Onboarding {
         if status.complete {
             state.steps["access-ready"] = "complete"
             try OnboardingStore.save(state)
+            if hostInstalled, hostReady, !skipPermissionGuide, !options.quiet,
+               (options.backend ?? ProcessInfo.processInfo.environment["NOTESCLI_BACKEND"]) != "fake",
+               NotesCLIApplication.supportsEmbeddedEditor(at: app),
+               OnboardingInteraction.canShowPermissionGuide(json: options.json, stdinIsTTY: isatty(STDIN_FILENO) == 1,
+                    stdoutIsTTY: isatty(STDOUT_FILENO) == 1, environment: ProcessInfo.processInfo.environment) {
+                offerEditor(&state)
+            }
         }
         return status
     }
 
+    private static func offerEditor(_ state: inout OnboardingState) {
+        let job = EditorLogin.local
+        do {
+            try EditorOnboarding.run(choice: state.steps[EditorOnboarding.step].flatMap(EditorOnboarding.Choice.init),
+                ask: { EditorOnboarding.ask() }, save: { choice in
+                    state.steps[EditorOnboarding.step] = choice.rawValue
+                    try OnboardingStore.save(state)
+                }, isEnabled: job.isEnabled,
+                openGuide: { PermissionGuide.showEditorAccessibility() },
+                confirmAccess: EditorOnboarding.confirmAccess, start: { try EditorOnboarding.launch(job) }, show: { print($0) })
+        } catch {
+            Output.error("Optional editor setup didn’t finish: \(error)")
+        }
+    }
+
     static func report(options: GlobalOptions, checkOnly: Bool) throws -> OnboardingReport {
-        let hostAvailable = HostInstallation.sourceApp != nil
-        let hostInstalled = hostAvailable && HostInstallation.isCurrentInstall
+        let hostAvailable = hostSource(options: options) != nil
+        let hostInstalled = hostAvailable && currentHostInstall
         return statusReport(options: options, checkOnly: checkOnly, hostAvailable: hostAvailable,
                             hostInstalled: hostInstalled, hostReady: hostInstalled && CapabilityHostClient.isAvailable())
+    }
+
+    private static var currentHostInstall: Bool {
+        HostInstallation.isCurrentInstall && HostInstallation.usesAppService
+            && HostInstallation.isInstalledInSharedApplications
+            && !FileManager.default.fileExists(atPath: CapabilityHostPaths.launchAgent.path)
     }
 
     private static func statusReport(options: GlobalOptions, checkOnly: Bool, hostAvailable: Bool, hostInstalled: Bool,

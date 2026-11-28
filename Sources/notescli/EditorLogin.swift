@@ -5,9 +5,11 @@ import NotesHost
 
 struct EditorLogin {
     static let label = "com.saikrishnabolla.notescli.editor"
-    static var local: Self {
+    static var local: Self { installed(for: CapabilityHostPaths.app) }
+
+    static func installed(for app: URL) -> Self {
         Self(plist: CapabilityHostPaths.launchAgent.deletingLastPathComponent().appendingPathComponent("\(label).plist"),
-             app: CapabilityHostPaths.app, uid: getuid(), launchctl: HostInstallation.launchctl,
+             app: app, uid: getuid(), launchctl: HostInstallation.launchctl,
              jobDescription: describeJob)
     }
 
@@ -22,7 +24,17 @@ struct EditorLogin {
     private enum Record: Equatable { case current, legacy }
 
     func runtimeStatus() -> EditorLoginRuntime {
-        jobDescription(service).map(EditorLoginRuntime.init(jobDescription:)) ?? .notLoaded
+        runtime().status
+    }
+
+    func runtime() -> (status: EditorLoginRuntime, pid: pid_t?) {
+        guard let description = jobDescription(service) else { return (.notLoaded, nil) }
+        let pid = description.split(whereSeparator: \.isNewline).lazy
+            .compactMap { line -> pid_t? in
+                let value = line.trimmingCharacters(in: .whitespaces)
+                return value.hasPrefix("pid = ") ? pid_t(value.dropFirst(6)) : nil
+            }.first
+        return (EditorLoginRuntime(jobDescription: description), pid)
     }
 
     private static func describeJob(_ service: String) -> String? {
@@ -137,6 +149,35 @@ struct EditorLogin {
         try migrateLegacy(restart: wasLoaded)
     }
 
+    func relocate(to destination: Self) throws {
+        let record = try installedRecord()
+        let wasLoaded = try hasOwnedJob(record)
+        guard let record else { return }
+        let former = try launchAgentData(record)
+        let replacement = try destination.launchAgentData()
+        if wasLoaded { try stop() }
+        do {
+            guard try installedRecord() == record else { throw unowned }
+            try replacement.write(to: plist, options: .atomic)
+            if wasLoaded, launchctl(["bootstrap", domain, plist.path]) != 0 {
+                throw NotesError("editor_login_unavailable", "Could not restart the editor from /Applications.")
+            }
+        } catch {
+            do {
+                if try destination.installedRecord() == .current {
+                    if try destination.hasOwnedJob(.current) { try stop() }
+                    try former.write(to: plist, options: .atomic)
+                }
+            } catch let ownership as NotesError where ownership.code == unowned.code {
+                guard (try? installedRecord()) == record else { throw ownership }
+            }
+            if wasLoaded, try !hasOwnedJob(record), launchctl(["bootstrap", domain, plist.path]) != 0 {
+                throw NotesError("editor_login_migration_rollback_failed", "Could not restore the former editor login job.")
+            }
+            throw error
+        }
+    }
+
     func restartLegacyAfterAppRollback() throws {
         guard try installedRecord() == .legacy, try hasOwnedJob(.legacy) else { return }
         guard launchctl(["kickstart", "-k", service]) == 0 else {
@@ -233,6 +274,18 @@ enum EditorLoginRuntime: Equatable {
 enum EditorInstance {
     static var lockURL: URL { CapabilityHostPaths.supportDirectory.appendingPathComponent("editor-instance.lock") }
 
+    static func readyProcessID(at url: URL = lockURL) -> pid_t? {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, flock(fd, LOCK_SH | LOCK_NB) != 0, errno == EWOULDBLOCK,
+              let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 24),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return pid_t(text)
+    }
+
     static func acquire(at url: URL = lockURL) throws -> Int32 {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -245,7 +298,14 @@ enum EditorInstance {
             close(fd)
             throw unavailable
         }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            let data = Array(String(getpid()).utf8)
+            if ftruncate(fd, 0) == 0, data.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == data.count {
+                return fd
+            }
+            close(fd)
+            throw unavailable
+        }
         let code = errno
         close(fd)
         if code == EWOULDBLOCK {

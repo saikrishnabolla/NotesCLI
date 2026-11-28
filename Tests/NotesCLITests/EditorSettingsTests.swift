@@ -167,11 +167,12 @@ final class EditorSettingsTests: XCTestCase {
     func testAccessibilityGuideOpensOnlyTheAccessibilityPane() {
         var calls: [[String]] = []
         var messages: [String] = []
-        PermissionGuide.openEditorAccessibility(usesApp: true, launch: { calls.append($0); return false },
+        PermissionGuide.openEditorAccessibility(usesApp: true, app: URL(fileURLWithPath: "/Applications/Notes CLI.app"),
+                                                launch: { calls.append($0); return false },
                                                 show: { messages.append($0) })
         XCTAssertEqual(calls, [["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]])
         XCTAssertEqual(messages.first, "In System Settings > Privacy & Security, look for Accessibility or Device Control and Data Access.")
-        XCTAssertEqual(messages.last, "Turn on Notes CLI. If it isn’t listed, add Notes CLI.app from your Applications folder.")
+        XCTAssertEqual(messages.last, "Turn on Notes CLI. If it isn’t listed, click + and choose Notes CLI.app in /Applications.")
         PermissionGuide.openEditorAccessibility(usesApp: false, launch: { _ in true }, show: { messages.append($0) })
         XCTAssertEqual(messages.last, "Allow the app that runs notescli, such as Terminal.")
     }
@@ -196,9 +197,9 @@ final class EditorSettingsTests: XCTestCase {
             try write(info.merging(["NotesCLIEmbeddedEditor": true]) { _, new in new })
             XCTAssertTrue(NotesCLIApplication.supportsEmbeddedEditor(at: app))
             let bundle = try XCTUnwrap(Bundle(url: app))
-            XCTAssertTrue(NotesCLIApplication.isMainExecutable(bundle: bundle, invokedAs: main.path))
-            XCTAssertFalse(NotesCLIApplication.isMainExecutable(bundle: bundle, invokedAs: helper.path))
-            XCTAssertFalse(NotesCLIApplication.isMainExecutable(bundle: .main, invokedAs: main.path))
+            XCTAssertTrue(NotesCLIApplication.isMainExecutable(bundle: bundle, processPath: main.path))
+            XCTAssertFalse(NotesCLIApplication.isMainExecutable(bundle: bundle, processPath: helper.path))
+            XCTAssertFalse(NotesCLIApplication.isMainExecutable(bundle: .main, processPath: main.path))
         }
     }
 

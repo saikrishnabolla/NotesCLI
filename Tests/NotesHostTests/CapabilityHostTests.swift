@@ -62,7 +62,16 @@ final class CapabilityHostTests: XCTestCase {
 
     func testPublicAppPathUsesNewNameAndKeepsLegacyMigrationPath() {
         XCTAssertEqual(CapabilityHostPaths.app.lastPathComponent, "Notes CLI.app")
+        XCTAssertEqual(CapabilityHostPaths.sharedApp.path, "/Applications/Notes CLI.app")
         XCTAssertEqual(CapabilityHostPaths.legacyApp.lastPathComponent, "NotesCLI Capability Host.app")
+    }
+
+    func testOnlyAnExistingPersonalAppIsUsedBeforeMigration() {
+        let shared = CapabilityHostPaths.sharedApp
+        let personal = URL(fileURLWithPath: "/Users/test/Applications/Notes CLI.app")
+        XCTAssertEqual(CapabilityHostPaths.installedApp(shared: shared, personal: personal, exists: { _ in false }), shared)
+        XCTAssertEqual(CapabilityHostPaths.installedApp(shared: shared, personal: personal, exists: { $0 == personal.path }), personal)
+        XCTAssertEqual(CapabilityHostPaths.installedApp(shared: shared, personal: personal, exists: { _ in true }), shared)
     }
 
     func testRequestCarriesHostProtocolAndCLIRelease() {

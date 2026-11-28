@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.17
+
+- Install Notes CLI.app in `/Applications` and move an existing copy from `~/Applications` during onboarding.
+- Show Notes CLI by name in macOS Background App Activity.
+- Offer slash commands and the formatting toolbar as an optional onboarding step.
+- Use the same drag guide for Full Disk Access and Accessibility, with room for the full button labels.
+
 ## 1.1.16
 
 - Start the editor as Notes CLI.app so macOS shows the app name and icon in its permissions list. The Terminal command is still `notescli`.

@@ -59,14 +59,15 @@ enum HostInstallation {
             root.appendingPathComponent("NotesCLI Capability Host.app", isDirectory: true),
             root.deletingLastPathComponent().appendingPathComponent("libexec/Notes CLI.app", isDirectory: true),
             root.deletingLastPathComponent().appendingPathComponent("libexec/NotesCLI Capability Host.app", isDirectory: true),
-            CapabilityHostPaths.app,
+            CapabilityHostPaths.sharedApp,
+            CapabilityHostPaths.personalApp,
             CapabilityHostPaths.legacyApp,
         ]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     static var requiresInstallOrUpgrade: Bool {
-        sourceApp != nil && !isCurrentInstall
+        sourceApp != nil && (!isCurrentInstall || !isInstalledInSharedApplications)
     }
 
     static var isCurrentInstall: Bool {
@@ -104,19 +105,17 @@ enum HostInstallation {
         return ["CFBundleShortVersionString", "CFBundleVersion"].map { values[$0] as? String ?? "" }
     }
 
-    static func launchAgentData() throws -> Data {
-        let executable = CapabilityHostPaths.app.appendingPathComponent("Contents/MacOS/Notes CLI").path
-        let object: [String: Any] = [
-            "Label": "com.saikrishnabolla.notescli.capability-host",
-            "ProgramArguments": [executable],
-            "RunAtLoad": true,
-            "KeepAlive": true,
-            "LimitLoadToSessionType": "Aqua",
-            "Umask": 63,
-            "StandardOutPath": "/dev/null",
-            "StandardErrorPath": "/dev/null",
-        ]
-        return try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
+    static var usesAppService: Bool { HostAppService.isPackaged(in: CapabilityHostPaths.app) }
+
+    static var isInstalledInSharedApplications: Bool {
+        FileManager.default.fileExists(atPath: CapabilityHostPaths.sharedApp.path)
+            && !FileManager.default.fileExists(atPath: CapabilityHostPaths.personalApp.path)
+            && !FileManager.default.fileExists(atPath: CapabilityHostPaths.legacyApp.path)
+    }
+
+    static var installedApps: [URL] {
+        [CapabilityHostPaths.sharedApp, CapabilityHostPaths.personalApp, CapabilityHostPaths.legacyApp]
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     static func validSignature(_ app: URL) -> Bool {
@@ -147,99 +146,128 @@ enum HostInstallation {
     }
 
     static func install(silent: Bool = false) throws {
-        guard let source = sourceApp else {
-            throw NotesError("host_app_missing", "The release does not contain Notes CLI.app.")
+        guard let source = sourceApp, HostAppService.isPackaged(in: source) else {
+            throw NotesError("host_app_missing", "Install the latest packaged Notes CLI release to set up the background app.")
         }
         let fileManager = FileManager.default
-        let appDirectory = CapabilityHostPaths.app.deletingLastPathComponent()
-        try fileManager.createDirectory(at: appDirectory, withIntermediateDirectories: true)
+        let targetApp = CapabilityHostPaths.sharedApp
+        let relocating = fileManager.fileExists(atPath: CapabilityHostPaths.personalApp.path)
+        let previousApp = relocating ? CapabilityHostPaths.personalApp : targetApp
+        let appDirectory = targetApp.deletingLastPathComponent()
+        for app in Set([targetApp, previousApp, CapabilityHostPaths.legacyApp]) {
+            guard (try? fileManager.destinationOfSymbolicLink(atPath: app.path)) == nil,
+                  !fileManager.fileExists(atPath: app.path) || validSignature(app) else {
+                throw NotesError("invalid_host_signature", "Refusing to replace an untrusted app at \(app.path).")
+            }
+        }
+        let adoptTarget = isCurrentInstall(at: targetApp, packagedSource: source) && HostAppService.isPackaged(in: targetApp)
+        if relocating, fileManager.fileExists(atPath: targetApp.path), !adoptTarget {
+            throw NotesError("host_app_conflict", "The app in /Applications does not match this release. Ask an administrator to update it before running setup again.")
+        }
         let staged = appDirectory
             .appendingPathComponent(".Notes CLI-\(UUID().uuidString).app")
         let appBackup = appDirectory
             .appendingPathComponent(".Notes CLI.backup-\(UUID().uuidString).app")
-        let legacyAppBackup = appDirectory
+        let legacyAppBackup = CapabilityHostPaths.legacyApp.deletingLastPathComponent()
             .appendingPathComponent(".Notes CLI.legacy-backup-\(UUID().uuidString).app")
         let launchAgentDirectory = CapabilityHostPaths.launchAgent.deletingLastPathComponent()
         let launchAgentBackup = launchAgentDirectory
             .appendingPathComponent(".com.saikrishnabolla.notescli.capability-host.backup-\(UUID().uuidString).plist")
-        let hadApp = fileManager.fileExists(atPath: CapabilityHostPaths.app.path)
+        let hadApp = fileManager.fileExists(atPath: previousApp.path)
         let hadLegacyApp = fileManager.fileExists(atPath: CapabilityHostPaths.legacyApp.path)
         let hadLaunchAgent = fileManager.fileExists(atPath: CapabilityHostPaths.launchAgent.path)
+        let targetService = adoptTarget ? try HostAppService.invoke(.status, in: targetApp) : .notFound
+        let resumingTarget = relocating && targetService.registered
+        let previousService: HostAppService.State = resumingTarget || (adoptTarget && !relocating)
+            ? .notFound : try HostAppService.invoke(.status, in: previousApp)
+        if previousService == .approval { throw HostAppService.approvalError }
+        if !relocating, !hadLegacyApp, !hadLaunchAgent, adoptTarget {
+            let state = try HostAppService.invoke(.register, in: targetApp)
+            if state == .approval { throw HostAppService.approvalError }
+            guard state == .enabled, waitForHost(compatible: true) else {
+                throw NotesError("host_start_failed", "The Notes CLI background service did not become ready.")
+            }
+            return
+        }
+        guard adoptTarget || fileManager.isWritableFile(atPath: appDirectory.path) else {
+            throw NotesError("host_app_install_permission", "Notes CLI needs to install its app in /Applications.",
+                hint: "Ask an administrator to install the signed Notes CLI.app from the release, then run 'notescli onboard' as your own user.")
+        }
+        let domain = "gui/\(getuid())"
+        let legacyWasLoaded = launchctl(["print", "\(domain)/\(HostAppService.legacyLabel)"]) == 0
         var mutationBegan = false
+        var newAppInstalled = false
+        var previousAppRemoved = false
+        var registrationAttempted = false
+        var approvalPending = false
         var migratingEditor = false
 
         func removeIfPresent(_ url: URL) {
             if fileManager.fileExists(atPath: url.path) { try? fileManager.removeItem(at: url) }
         }
-        func serviceLoaded() -> Bool {
-            launchctl(["print", "gui/\(getuid())/com.saikrishnabolla.notescli.capability-host"]) == 0
-        }
-        func waitUntilUnloaded() -> Bool {
-            for _ in 0..<20 {
-                if !serviceLoaded() { return true }
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            return !serviceLoaded()
-        }
-        func waitUntilReady(attempts: Int = 40) -> Bool {
-            for _ in 0..<attempts {
-                if CapabilityHostClient.isAvailable() { return true }
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            return CapabilityHostClient.isAvailable()
-        }
-
-        func waitForBootstrappedHost() -> Bool {
-            // The generated LaunchAgent already uses RunAtLoad. Don't kill and
-            // relaunch the process that may already be verifying its signature.
-            if waitUntilReady(attempts: 5) { return true }
-            _ = launchctl(["kickstart", "gui/\(getuid())/com.saikrishnabolla.notescli.capability-host"])
-            return waitUntilReady()
-        }
-
         do {
-            try fileManager.copyItem(at: source, to: staged)
-            guard validSignature(staged) else {
-                throw NotesError("invalid_host_signature", "Notes CLI is not signed by the expected developer team.")
+            if !adoptTarget {
+                try fileManager.copyItem(at: source, to: staged)
+                guard isCurrentInstall(at: staged, packagedSource: source) else {
+                    throw NotesError("invalid_host_release", "The signed Notes CLI app does not match this release.")
+                }
             }
             try fileManager.createDirectory(at: launchAgentDirectory, withIntermediateDirectories: true)
-            if hadApp { try fileManager.copyItem(at: CapabilityHostPaths.app, to: appBackup) }
+            if hadApp && !relocating && !adoptTarget { try fileManager.copyItem(at: previousApp, to: appBackup) }
             if hadLegacyApp { try fileManager.copyItem(at: CapabilityHostPaths.legacyApp, to: legacyAppBackup) }
             if hadLaunchAgent { try fileManager.copyItem(at: CapabilityHostPaths.launchAgent, to: launchAgentBackup) }
 
-            if serviceLoaded() {
-                guard launchctl(["bootout", "gui/\(getuid())", CapabilityHostPaths.launchAgent.path]) == 0 else {
+            if legacyWasLoaded {
+                guard hadLaunchAgent, launchctl(["bootout", domain, CapabilityHostPaths.launchAgent.path]) == 0 else {
                     throw NotesError("host_stop_failed", "The current Notes CLI app could not be stopped safely.")
                 }
                 mutationBegan = true
-                guard waitUntilUnloaded() else {
+                guard waitUntilUnloaded(HostAppService.legacyLabel) else {
                     throw NotesError("host_stop_failed", "Notes CLI did not stop before replacement.")
                 }
-            } else {
+            }
+            if previousService.registered {
                 mutationBegan = true
+                _ = try HostAppService.invoke(.unregister, in: previousApp)
+                guard waitUntilUnloaded(HostAppService.label) else {
+                    throw NotesError("host_stop_failed", "The background service did not stop before replacement.")
+                }
             }
 
-            removeIfPresent(CapabilityHostPaths.socket)
-            removeIfPresent(CapabilityHostPaths.app)
-            try fileManager.moveItem(at: staged, to: CapabilityHostPaths.app)
-            try launchAgentData().write(to: CapabilityHostPaths.launchAgent, options: .atomic)
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: CapabilityHostPaths.launchAgent.path)
-            guard launchctl(["bootstrap", "gui/\(getuid())", CapabilityHostPaths.launchAgent.path]) == 0 else {
-                throw NotesError("host_start_failed", "Notes CLI was installed, but macOS could not start it.")
+            mutationBegan = true
+            if hadLaunchAgent { try fileManager.removeItem(at: CapabilityHostPaths.launchAgent) }
+            if !resumingTarget && !targetService.registered { removeIfPresent(CapabilityHostPaths.socket) }
+            if !adoptTarget {
+                if !relocating && hadApp {
+                    try fileManager.removeItem(at: previousApp)
+                    previousAppRemoved = true
+                }
+                try fileManager.moveItem(at: staged, to: targetApp)
+                newAppInstalled = true
             }
-            guard waitForBootstrappedHost() else {
+            registrationAttempted = !targetService.registered || previousService.registered
+            let registration = try HostAppService.invoke(.register, in: targetApp)
+            approvalPending = registration == .approval
+            if approvalPending, !relocating, !adoptTarget, hadApp {
+                throw NotesError("host_approval_required",
+                    "macOS did not approve the replacement background service. The previous Notes CLI installation was kept.")
+            }
+            guard approvalPending || (registration == .enabled && waitForHost(compatible: true)) else {
                 throw NotesError("host_start_failed", "Notes CLI was installed, but it did not become ready.")
             }
 
-            if hadLegacyApp { try fileManager.removeItem(at: CapabilityHostPaths.legacyApp) }
-            if NotesCLIApplication.supportsEmbeddedEditor(at: CapabilityHostPaths.app) {
+            if !approvalPending, hadLegacyApp { try fileManager.removeItem(at: CapabilityHostPaths.legacyApp) }
+            if !approvalPending, relocating {
+                try EditorLogin.installed(for: previousApp).relocate(to: EditorLogin.installed(for: targetApp))
+                do { try fileManager.removeItem(at: previousApp) }
+                catch { Output.error("Notes CLI moved to /Applications. The inactive copy at \(previousApp.path) could not be removed.") }
+            } else if !approvalPending, NotesCLIApplication.supportsEmbeddedEditor(at: targetApp) {
                 migratingEditor = true
                 try EditorLogin.local.migrateIfNeeded()
             }
             removeIfPresent(appBackup)
             removeIfPresent(legacyAppBackup)
             removeIfPresent(launchAgentBackup)
-            if !silent { print("Installed Notes CLI at \(CapabilityHostPaths.app.path)") }
         } catch {
             let installError = error
             removeIfPresent(staged)
@@ -250,44 +278,94 @@ enum HostInstallation {
                 throw installError
             }
 
-            _ = launchctl(["bootout", "gui/\(getuid())", CapabilityHostPaths.launchAgent.path])
-            _ = waitUntilUnloaded()
-            removeIfPresent(CapabilityHostPaths.socket)
-            removeIfPresent(CapabilityHostPaths.app)
-            removeIfPresent(CapabilityHostPaths.launchAgent)
             do {
-                if hadApp { try fileManager.moveItem(at: appBackup, to: CapabilityHostPaths.app) }
-                if hadLegacyApp {
-                    removeIfPresent(CapabilityHostPaths.legacyApp)
+                if registrationAttempted {
+                    _ = try? HostAppService.invoke(.unregister, in: targetApp)
+                }
+                if !resumingTarget && !targetService.registered { removeIfPresent(CapabilityHostPaths.socket) }
+                if newAppInstalled { try fileManager.removeItem(at: targetApp) }
+                removeIfPresent(CapabilityHostPaths.launchAgent)
+                if previousAppRemoved { try fileManager.moveItem(at: appBackup, to: previousApp) }
+                if hadLegacyApp, !fileManager.fileExists(atPath: CapabilityHostPaths.legacyApp.path) {
                     try fileManager.moveItem(at: legacyAppBackup, to: CapabilityHostPaths.legacyApp)
                 }
                 if hadLaunchAgent { try fileManager.moveItem(at: launchAgentBackup, to: CapabilityHostPaths.launchAgent) }
-                if (hadApp || hadLegacyApp), hadLaunchAgent {
-                    guard launchctl(["bootstrap", "gui/\(getuid())", CapabilityHostPaths.launchAgent.path]) == 0 else {
+                if registrationAttempted, !waitUntilUnloaded(HostAppService.label) {
+                    throw NotesError("host_stop_failed", "The previous files were restored, but the replacement background service is still registered.")
+                }
+                if previousService.registered {
+                    guard try HostAppService.invoke(.register, in: previousApp) == .enabled, waitForHost() else {
+                        throw NotesError("host_rollback_failed", "The previous background service could not be restored.")
+                    }
+                }
+                if legacyWasLoaded {
+                    guard launchctl(["bootstrap", domain, CapabilityHostPaths.launchAgent.path]) == 0 else {
                         throw NotesError("host_rollback_failed", "The previous Notes CLI app could not be restored in macOS.")
                     }
-                    guard waitForBootstrappedHost() else {
+                    guard waitForHost(label: HostAppService.legacyLabel) else {
                         throw NotesError("host_rollback_failed", "The previous Notes CLI app was restored, but it did not become ready.")
                     }
                 }
                 if migratingEditor { try EditorLogin.local.restartLegacyAfterAppRollback() }
+                removeIfPresent(appBackup)
+                removeIfPresent(legacyAppBackup)
+                removeIfPresent(launchAgentBackup)
             } catch {
                 throw NotesError("host_rollback_failed",
                                  "Replacing Notes CLI failed (\(installError)). Restoring the previous app also failed (\(error)).")
             }
             throw installError
         }
+        if approvalPending { throw HostAppService.approvalError }
+        if !silent { print("Installed Notes CLI at \(targetApp.path)") }
     }
 
-    static func uninstall() throws {
-        try EditorLogin.local.disable()
+    private static func waitUntilUnloaded(_ label: String) -> Bool {
+        for _ in 0..<40 {
+            if launchctl(["print", "gui/\(getuid())/\(label)"]) != 0 { return true }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return false
+    }
+
+    private static func waitForHost(label: String = HostAppService.label, compatible: Bool = false) -> Bool {
+        func ready() -> Bool {
+            compatible ? CapabilityHostClient.notesAccessReady() != nil : CapabilityHostClient.isAvailable()
+        }
+        for attempt in 0..<45 {
+            if ready() { return true }
+            if attempt == 5 { _ = launchctl(["kickstart", "gui/\(getuid())/\(label)"]) }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return ready()
+    }
+
+    static func uninstall(reportSharedApp: Bool = true) throws {
+        let apps = installedApps
+        guard apps.allSatisfy(validSignature) else {
+            throw NotesError("uninstall_not_owned", "Refusing to remove a Notes CLI app that is not signed by the expected developer team.")
+        }
+        let editorApp = apps.contains(CapabilityHostPaths.personalApp) ? CapabilityHostPaths.personalApp : CapabilityHostPaths.app
+        try EditorLogin.installed(for: editorApp).disable()
+        if usesAppService {
+            guard validSignature(CapabilityHostPaths.app) else {
+                throw NotesError("invalid_host_signature", "Refusing to run the untrusted Notes CLI app.")
+            }
+            _ = try HostAppService.invoke(.unregister)
+            guard waitUntilUnloaded(HostAppService.label) else {
+                throw NotesError("host_stop_failed", "The Notes CLI background service did not stop.")
+            }
+        }
         _ = launchctl(["bootout", "gui/\(getuid())", CapabilityHostPaths.launchAgent.path])
-        for target in [CapabilityHostPaths.launchAgent, CapabilityHostPaths.app, CapabilityHostPaths.legacyApp]
+        for target in [CapabilityHostPaths.launchAgent] + apps.filter({ $0 != CapabilityHostPaths.sharedApp })
             where FileManager.default.fileExists(atPath: target.path) {
             try FileManager.default.removeItem(at: target)
         }
         if FileManager.default.fileExists(atPath: CapabilityHostPaths.socket.path) {
             try? FileManager.default.removeItem(at: CapabilityHostPaths.socket)
+        }
+        if reportSharedApp, apps.contains(CapabilityHostPaths.sharedApp) {
+            print("Removed Notes CLI for this user. The shared app remains in /Applications.")
         }
     }
 }
@@ -300,7 +378,8 @@ struct HostInstall: ParsableCommand {
 struct HostRestart: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "restart")
     func run() throws {
-        guard HostInstallation.launchctl(["kickstart", "-k", "gui/\(getuid())/com.saikrishnabolla.notescli.capability-host"]) == 0 else {
+        let label = HostInstallation.usesAppService ? HostAppService.label : HostAppService.legacyLabel
+        guard HostInstallation.launchctl(["kickstart", "-k", "gui/\(getuid())/\(label)"]) == 0 else {
             throw NotesError("host_restart_failed", "Notes CLI is not installed or could not restart.")
         }
     }
@@ -310,7 +389,7 @@ struct HostUninstall: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "uninstall")
     @Flag var dryRun = false
     func run() throws {
-        let targets = [CapabilityHostPaths.launchAgent, CapabilityHostPaths.app, CapabilityHostPaths.legacyApp]
+        let targets = [CapabilityHostPaths.launchAgent] + HostInstallation.installedApps
         if dryRun {
             if try EditorLogin.local.isEnabled() { print(EditorLogin.local.plist.path) }
             targets.forEach { print($0.path) }; return

@@ -16,11 +16,10 @@ notescli onboard
 From a release archive:
 
 ```bash
-tar -xzf notescli-1.1.16-macos-universal.tar.gz
-mkdir -p "$HOME/.local/bin" "$HOME/Applications"
+tar -xzf notescli-1.1.17-macos-universal.tar.gz
+./notescli onboard
+mkdir -p "$HOME/.local/bin"
 install -m 755 notescli "$HOME/.local/bin/notescli"
-ditto "Notes CLI.app" "$HOME/Applications/Notes CLI.app"
-"$HOME/.local/bin/notescli" onboard
 ```
 
 To build from source:
@@ -37,7 +36,7 @@ See [Installation](docs/install.md) for permissions and Gatekeeper notes.
 
 ## First run
 
-Run `notescli onboard` after an install or upgrade. It installs or updates `~/Applications/Notes CLI.app`, starts it, and resumes where you left off until required access is ready.
+Run `notescli onboard` after an install or upgrade. It installs or updates `/Applications/Notes CLI.app`, starts it, and resumes permission setup.
 
 ```bash
 notescli onboard

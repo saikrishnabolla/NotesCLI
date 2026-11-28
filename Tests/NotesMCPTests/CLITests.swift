@@ -379,23 +379,23 @@ final class CLITests: XCTestCase {
                        "Notes CLI is ready. Try 'notescli list'.")
     }
 
-    func testOnboardRecognizesInstalledNotesCLIApp() throws {
+    func testFakeOnboardIgnoresInstalledNotesCLIApp() throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let app = home.appendingPathComponent("Applications/Notes CLI.app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         let environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path]
 
-        let result = try run(["--backend", "fake", "onboard", "--check-only", "--json"], environment: environment)
+        let result = try run(["--backend", "fake", "onboard", "--json"], environment: environment)
         XCTAssertEqual(result.0, 0, result.2)
         let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.1.utf8)) as? [String: Any])
         let steps = try XCTUnwrap(report["steps"] as? [[String: Any]])
         let install = try XCTUnwrap(steps.first { $0["id"] as? String == "host-install" })
-        XCTAssertEqual(install["required"] as? Bool, true)
-        XCTAssertEqual(install["status"] as? String, "pending")
+        XCTAssertEqual(install["required"] as? Bool, false)
+        XCTAssertEqual(install["status"] as? String, "not_available")
     }
 
-    func testOnboardRecognizesLegacyAppForMigration() throws {
+    func testFakeOnboardIgnoresLegacyApp() throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let app = home.appendingPathComponent("Applications/NotesCLI Capability Host.app")
@@ -407,8 +407,8 @@ final class CLITests: XCTestCase {
         let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.1.utf8)) as? [String: Any])
         let steps = try XCTUnwrap(report["steps"] as? [[String: Any]])
         let install = try XCTUnwrap(steps.first { $0["id"] as? String == "host-install" })
-        XCTAssertEqual(install["required"] as? Bool, true)
-        XCTAssertEqual(install["status"] as? String, "pending")
+        XCTAssertEqual(install["required"] as? Bool, false)
+        XCTAssertEqual(install["status"] as? String, "not_available")
     }
 
     func testManifestUninstallDryRunAndOwnershipGuard() throws {

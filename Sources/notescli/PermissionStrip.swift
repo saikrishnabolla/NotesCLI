@@ -18,14 +18,29 @@ enum PermissionStripStep: Equatable {
     }
 }
 
+enum PermissionStripMode {
+    case fullDiskAccess, accessibility
+
+    func instruction(for step: PermissionStripStep) -> String {
+        switch (self, step) {
+        case (.accessibility, .addApp): "Drag Notes CLI into the list, or use +"
+        case (.accessibility, .enableAccess): "Turn on Notes CLI, then continue"
+        default: step.instruction
+        }
+    }
+
+    var permissionName: String { self == .accessibility ? "Accessibility" : "Full Disk Access" }
+}
+
 @MainActor
 internal enum PermissionStrip {
     private static var running = false
 
     static func run(
         app: URL,
+        mode: PermissionStripMode = .fullDiskAccess,
         openSettings: () -> Bool,
-        probe: @escaping @Sendable () -> Bool
+        probe: (@Sendable () -> Bool)? = nil
     ) -> Bool? {
         guard !running, app.isFileURL,
               FileManager.default.fileExists(atPath: app.path),
@@ -42,7 +57,7 @@ internal enum PermissionStrip {
             if policy == .prohibited { application.setActivationPolicy(policy) }
         }
 
-        let session = StripSession(app: app, probe: probe)
+        let session = StripSession(app: app, mode: mode, probe: probe)
         defer { session.stop() }
         guard openSettings() else { return nil }
         session.start()
@@ -69,7 +84,7 @@ private final class StripSession: NSObject {
 
     private let panel: NSPanel
     private let content: PermissionStripContent
-    private let check: StripProbe
+    private let check: StripProbe?
     private var timer: Timer?
     private var startedAt: TimeInterval = 0
     private var nextProbeAt: TimeInterval = 0
@@ -77,15 +92,15 @@ private final class StripSession: NSObject {
     private(set) var finished = false
     private(set) var result: Bool?
 
-    init(app: URL, probe: @escaping @Sendable () -> Bool) {
-        content = PermissionStripContent(app: app)
+    init(app: URL, mode: PermissionStripMode, probe: (@Sendable () -> Bool)?) {
+        content = PermissionStripContent(app: app, mode: mode)
         panel = StripPanel(
             contentRect: content.frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        check = StripProbe(probe)
+        check = probe.map(StripProbe.init)
         super.init()
 
         panel.title = "Notes CLI Permission Guide"
@@ -101,6 +116,7 @@ private final class StripSession: NSObject {
         panel.contentView = content
         panel.invalidateShadow()
         content.onDismiss = { [weak self] in self?.finish(false) }
+        content.onContinue = { [weak self] in self?.finish(true) }
     }
 
     func start() {
@@ -116,7 +132,7 @@ private final class StripSession: NSObject {
     func stop() {
         timer?.invalidate()
         timer = nil
-        check.cancel()
+        check?.cancel()
         panel.close()
     }
 
@@ -130,7 +146,7 @@ private final class StripSession: NSObject {
     private func tick() {
         guard !finished else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if check.takeResult() == true {
+        if check?.takeResult() == true {
             finish(true)
             return
         }
@@ -166,7 +182,7 @@ private final class StripSession: NSObject {
             panel.orderOut(nil)
         }
 
-        if shown, now >= nextProbeAt, check.start() {
+        if shown, now >= nextProbeAt, check?.start() == true {
             nextProbeAt = now + 1
         }
     }
@@ -222,22 +238,42 @@ private final class StripPanel: NSPanel {
 @MainActor
 final class PermissionStripContent: NSVisualEffectView {
     private let app: URL
+    private let mode: PermissionStripMode
     private let drag: StripDragView
     private let tint = NSView()
     private let instruction = NSTextField(labelWithString: "")
+    private let instructionFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
     private let finder = StripButton(title: "Show in Finder", target: nil, action: nil)
     private let alreadyAdded = StripButton(title: "Already added?", target: nil, action: nil)
+    private let proceed = StripButton(title: "Continue", target: nil, action: nil)
     private let dismiss = StripButton(frame: .zero)
     private(set) var step = PermissionStripStep.addApp
     var onDismiss: (() -> Void)?
+    var onContinue: (() -> Void)?
     var onReveal: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
+    private let addInstructionX: CGFloat = 70
+    private let instructionGap: CGFloat = 10
+    private let buttonGap: CGFloat = 3
+    private let trailingActionsSpace: CGFloat = 38
+    private var finderWidth: CGFloat { ceil(finder.intrinsicContentSize.width) }
+    private var alreadyAddedWidth: CGFloat { ceil(alreadyAdded.intrinsicContentSize.width) }
+    private var proceedWidth: CGFloat { ceil(proceed.intrinsicContentSize.width) }
+
     var preferredSize: CGSize {
-        CGSize(width: step == .addApp ? 514 : 368, height: 54)
+        let textWidth = (instruction.stringValue as NSString).size(withAttributes: [.font: instructionFont]).width
+        let instructionWidth = ceil(textWidth) + 16
+        let width = step == .addApp
+            ? max(514, addInstructionX + instructionWidth + instructionGap + alreadyAddedWidth
+                  + buttonGap + finderWidth + trailingActionsSpace
+                  + (proceed.isHidden ? 0 : buttonGap + proceedWidth))
+            : max(368, instructionWidth + 96 + (proceed.isHidden ? 0 : proceedWidth + instructionGap))
+        return CGSize(width: width, height: 54)
     }
 
-    init(app: URL) {
+    init(app: URL, mode: PermissionStripMode = .fullDiskAccess) {
         self.app = app
+        self.mode = mode
         drag = StripDragView(app: app, frame: .zero)
         super.init(frame: NSRect(x: 0, y: 0, width: 514, height: 54))
         material = .popover
@@ -249,13 +285,14 @@ final class PermissionStripContent: NSVisualEffectView {
         tint.wantsLayer = true
         tint.setAccessibilityElement(false)
 
-        instruction.font = .systemFont(ofSize: 15, weight: .semibold)
+        instruction.font = instructionFont
         instruction.textColor = .labelColor
-        instruction.lineBreakMode = .byTruncatingTail
+        instruction.lineBreakMode = .byClipping
 
-        for (button, action) in [(finder, #selector(revealApp)), (alreadyAdded, #selector(showEnableStep))] {
-            button.bezelStyle = .rounded
-            button.controlSize = .small
+        for (button, action) in [(finder, #selector(revealApp)), (alreadyAdded, #selector(showEnableStep)),
+                                 (proceed, #selector(continueGuide))] {
+            button.drawsFullTitle = true
+            button.isBordered = false
             button.target = self
             button.action = action
         }
@@ -272,11 +309,9 @@ final class PermissionStripContent: NSVisualEffectView {
             guard let self else { return }
             setStep(step.afterDrop(operation))
         }
-        for view in [tint, drag, instruction, finder, alreadyAdded, dismiss] { addSubview(view) }
-        nextKeyView = alreadyAdded
+        for view in [tint, drag, instruction, finder, alreadyAdded, proceed, dismiss] { addSubview(view) }
         alreadyAdded.nextKeyView = finder
-        finder.nextKeyView = dismiss
-        dismiss.nextKeyView = alreadyAdded
+        proceed.nextKeyView = dismiss
         setStep(.addApp)
     }
 
@@ -292,12 +327,20 @@ final class PermissionStripContent: NSVisualEffectView {
         dismiss.frame = NSRect(x: width - 36, y: 11, width: 28, height: 32)
         if step == .addApp {
             drag.frame = NSRect(x: 4, y: 0, width: 65, height: 54)
-            finder.frame = NSRect(x: width - 137, y: 14, width: 99, height: 25)
-            alreadyAdded.frame = NSRect(x: width - 238, y: 14, width: 98, height: 25)
-            instruction.frame = NSRect(x: 70, y: 18, width: width - 318, height: 19)
+            let proceedX = width - trailingActionsSpace - proceedWidth
+            let finderX = width - trailingActionsSpace - finderWidth
+                - (proceed.isHidden ? 0 : proceedWidth + buttonGap)
+            let alreadyAddedX = finderX - buttonGap - alreadyAddedWidth
+            finder.frame = NSRect(x: finderX, y: 14, width: finderWidth, height: 25)
+            alreadyAdded.frame = NSRect(x: alreadyAddedX, y: 14, width: alreadyAddedWidth, height: 25)
+            proceed.frame = NSRect(x: proceedX, y: 14, width: proceedWidth, height: 25)
+            instruction.frame = NSRect(x: addInstructionX, y: 18,
+                                       width: max(0, alreadyAddedX - instructionGap - addInstructionX), height: 19)
         } else {
             drag.frame = NSRect(x: 4, y: 0, width: 46, height: 54)
-            instruction.frame = NSRect(x: 54, y: 18, width: width - 96, height: 19)
+            let textWidth = width - 96 - (proceed.isHidden ? 0 : proceedWidth + instructionGap)
+            instruction.frame = NSRect(x: 54, y: 18, width: max(0, textWidth), height: 19)
+            proceed.frame = NSRect(x: width - trailingActionsSpace - proceedWidth, y: 14, width: proceedWidth, height: 25)
         }
     }
 
@@ -309,12 +352,16 @@ final class PermissionStripContent: NSVisualEffectView {
     private func setStep(_ value: PermissionStripStep) {
         step = value
         let adding = value == .addApp
-        instruction.stringValue = value.instruction
+        instruction.stringValue = mode.instruction(for: value)
         drag.showsGrip = adding
-        drag.toolTip = adding ? "Drag Notes CLI into Full Disk Access" : "Drag again if Notes CLI is not in the list"
+        drag.toolTip = adding ? "Drag Notes CLI into \(mode.permissionName)" : "Drag again if Notes CLI is not in the list"
         drag.menu = adding ? nil : retryMenu()
         alreadyAdded.isHidden = !adding
         finder.isHidden = !adding
+        proceed.isHidden = mode == .fullDiskAccess
+        finder.nextKeyView = proceed.isHidden ? dismiss : proceed
+        nextKeyView = adding ? alreadyAdded : (proceed.isHidden ? dismiss : proceed)
+        dismiss.nextKeyView = nextKeyView
         needsLayout = true
     }
 
@@ -329,6 +376,7 @@ final class PermissionStripContent: NSVisualEffectView {
     @objc private func showEnableStep() { setStep(.enableAccess) }
     @objc private func revealApp() { onReveal(app) }
     @objc private func dismissGuide() { onDismiss?() }
+    @objc private func continueGuide() { onContinue?() }
 }
 
 private final class StripProbe: @unchecked Sendable {
@@ -375,7 +423,29 @@ private final class StripProbe: @unchecked Sendable {
 
 @MainActor
 private final class StripButton: NSButton {
+    var drawsFullTitle = false { didSet { invalidateIntrinsicContentSize() } }
+    private let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private var titleSize: CGSize { (title as NSString).size(withAttributes: [.font: titleFont]) }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        guard drawsFullTitle else { return super.intrinsicContentSize }
+        return NSSize(width: ceil(titleSize.width) + 24, height: 25)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard drawsFullTitle else { super.draw(dirtyRect); return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bezel = bounds.insetBy(dx: 1, dy: 2)
+            let path = NSBezierPath(roundedRect: bezel, xRadius: 6, yRadius: 6)
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.22 : 0.12).setFill()
+            path.fill()
+            let size = titleSize
+            let origin = NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2)
+            (title as NSString).draw(at: origin, withAttributes: [.font: titleFont, .foregroundColor: NSColor.labelColor])
+        }
+    }
 }
 
 @MainActor

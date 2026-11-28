@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NotesCore
 import NotesHost
@@ -20,6 +21,46 @@ enum HostAppService {
 
     static func isPackaged(in app: URL) -> Bool {
         FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Library/LaunchAgents/\(plistName)").path)
+    }
+
+    static func runningProgram() -> URL? {
+        let service = "gui/\(getuid())/\(label)"
+        for attempt in 0..<20 {
+            if let description = describeJob(service), let pid = processID(in: description) {
+                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+                let count = proc_pidpath(pid, &path, UInt32(path.count))
+                if count > 0 {
+                    let executable = FileManager.default.string(withFileSystemRepresentation: path, length: Int(count))
+                    return URL(fileURLWithPath: executable).resolvingSymlinksInPath()
+                }
+            }
+            if attempt == 4 { HostInstallation.launchctl(["kickstart", service]) }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return nil
+    }
+
+    static func processID(in description: String) -> pid_t? {
+        description.split(whereSeparator: \.isNewline).lazy.compactMap { line -> pid_t? in
+            guard line.hasPrefix("\tpid = "), let pid = pid_t(line.dropFirst(7)), pid > 0 else { return nil }
+            return pid
+        }.first
+    }
+
+    static func describeJob(_ service: String) -> String? {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["print", service]
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            if task.terminationStatus == 0 { return String(decoding: data, as: UTF8.self) }
+        } catch {}
+        return nil
     }
 
     static func invoke(_ action: Action, in app: URL = CapabilityHostPaths.app) throws -> State {

@@ -4,6 +4,10 @@ import XCTest
 @testable import notescli
 
 final class HostInstallationTests: XCTestCase {
+    func testLaunchdProcessIDIgnoresNestedAndInvalidPIDs() {
+        XCTAssertEqual(HostAppService.processID(in: "\t\tpid = 91\n\tpid = 42\n"), 42)
+        XCTAssertNil(HostAppService.processID(in: "\tpid = 0\n\t\tpid = 91\n"))
+    }
     func testBundledAgentUsesAppRelativeExecutableAndDistinctLabel() throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

@@ -10,7 +10,7 @@ struct EditorLogin {
     static func installed(for app: URL) -> Self {
         Self(plist: CapabilityHostPaths.launchAgent.deletingLastPathComponent().appendingPathComponent("\(label).plist"),
              app: app, uid: getuid(), launchctl: HostInstallation.launchctl,
-             jobDescription: describeJob)
+             jobDescription: HostAppService.describeJob)
     }
 
     let plist: URL
@@ -29,28 +29,7 @@ struct EditorLogin {
 
     func runtime() -> (status: EditorLoginRuntime, pid: pid_t?) {
         guard let description = jobDescription(service) else { return (.notLoaded, nil) }
-        let pid = description.split(whereSeparator: \.isNewline).lazy
-            .compactMap { line -> pid_t? in
-                let value = line.trimmingCharacters(in: .whitespaces)
-                return value.hasPrefix("pid = ") ? pid_t(value.dropFirst(6)) : nil
-            }.first
-        return (EditorLoginRuntime(jobDescription: description), pid)
-    }
-
-    private static func describeJob(_ service: String) -> String? {
-        let task = Process()
-        let output = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        task.arguments = ["print", service]
-        task.standardOutput = output
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            if task.terminationStatus == 0 { return String(decoding: data, as: UTF8.self) }
-        } catch {}
-        return nil
+        return (EditorLoginRuntime(jobDescription: description), HostAppService.processID(in: description))
     }
 
     private func executable(_ record: Record) -> String {

@@ -177,7 +177,17 @@ enum HostInstallation {
         let hadLegacyApp = fileManager.fileExists(atPath: CapabilityHostPaths.legacyApp.path)
         let hadLaunchAgent = fileManager.fileExists(atPath: CapabilityHostPaths.launchAgent.path)
         let targetService = adoptTarget ? try HostAppService.invoke(.status, in: targetApp) : .notFound
-        let resumingTarget = relocating && targetService.registered
+        var resumingTarget = relocating && targetService == .approval
+        if relocating, targetService == .enabled {
+            // SMAppService status is shared by the app identity and agent label,
+            // so both copies can report enabled even if only one owns the job.
+            let targetProgram = targetApp.appendingPathComponent(NotesCLIApplication.mainPath).resolvingSymlinksInPath()
+            let previousProgram = previousApp.appendingPathComponent(NotesCLIApplication.mainPath).resolvingSymlinksInPath()
+            guard let program = HostAppService.runningProgram(), program == targetProgram || program == previousProgram else {
+                throw NotesError("host_start_failed", "Could not tell which Notes CLI copy macOS started. Run 'notescli onboard' again after allowing Notes CLI in Login Items & Extensions.")
+            }
+            resumingTarget = program == targetProgram
+        }
         let previousService: HostAppService.State = resumingTarget || (adoptTarget && !relocating)
             ? .notFound : try HostAppService.invoke(.status, in: previousApp)
         if previousService == .approval { throw HostAppService.approvalError }

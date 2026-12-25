@@ -37,7 +37,8 @@ enum NativeContractCanary {
             folder: folderName,
             allowShared: false
         )
-        let noteID = try required(created.write.writeResult.noteID?.uuid, "native canary note ID")
+        let createdID = try required(created.write.writeResult.noteID, "native canary note ID")
+        let noteID = createdID.reference
         var deleted = false
         defer {
             if !deleted, (try? writer.deleteNote(noteID, allowShared: false)) != nil { deleted = true }
@@ -80,7 +81,7 @@ enum NativeContractCanary {
         }
         _ = try writer.deleteNote(noteID, allowShared: false)
         deleted = true
-        return NativeContractCanaryReport(folder: folderName, noteID: noteID, elements: elements, deleted: deleted)
+        return NativeContractCanaryReport(folder: folderName, noteID: createdID.uuid, elements: elements, deleted: deleted)
     }
 
     private static func required<T>(_ value: T?, _ label: String) throws -> T {

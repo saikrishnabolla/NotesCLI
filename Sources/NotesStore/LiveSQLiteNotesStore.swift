@@ -2,44 +2,46 @@ import Foundation
 import NotesCore
 
 /// A long-lived reader that replaces its immutable snapshot when Notes changes on disk.
-public final class LiveSQLiteNotesStore: NotesReading, @unchecked Sendable {
+public final class LiveSQLiteNotesStore: IndexSnapshotSource, @unchecked Sendable {
     private let databaseURL: URL
     private let groupContainerURL: URL?
     private let lock = NSLock()
-    private var fingerprint: [String]
-    private var store: SQLiteNotesStore
+    private var store: SQLiteNotesStore?
 
-    public init(databaseURL: URL = SQLiteNotesStore.defaultDatabaseURL, groupContainerURL: URL? = nil) throws {
+    public init(databaseURL: URL = SQLiteNotesStore.defaultDatabaseURL, groupContainerURL: URL? = nil, deferred: Bool = false) throws {
         self.databaseURL = databaseURL
         self.groupContainerURL = groupContainerURL
-        fingerprint = try Self.fingerprint(databaseURL)
-        store = try SQLiteNotesStore(databaseURL: databaseURL, groupContainerURL: groupContainerURL, refresh: true)
+        _ = try indexRevision()
+        if !deferred { _ = try current() }
     }
 
-    private static func fingerprint(_ databaseURL: URL) throws -> [String] {
+    static func revision(_ databaseURL: URL) throws -> String {
         let fileManager = FileManager.default
-        return try ["", "-wal"].map { suffix in
+        guard fileManager.isReadableFile(atPath: databaseURL.path) else {
+            throw NotesError("full_disk_access_denied", "Cannot read the Notes database.", hint: "Grant Full Disk Access to the terminal or app running notescli.")
+        }
+        let parts = try ["", "-wal"].map { suffix in
             let path = databaseURL.path + suffix
             guard fileManager.fileExists(atPath: path) else { return "missing" }
             let attributes = try fileManager.attributesOfItem(atPath: path)
             let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
             let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
             let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate.bitPattern ?? 0
-            return "\(inode):\(size):\(modified)"
+            return "\(attributes[.systemNumber] ?? 0):\(inode):\(size):\(modified)"
         }
+        return parts.joined(separator: "/")
     }
+
+    public func indexRevision() throws -> String { try Self.revision(databaseURL) }
+    public func indexSnapshot() throws -> any IndexSnapshot { try current() }
+    public func editorSearch(_ query: EditorSearchQuery) throws -> [EditorSearchMatch] { try current().editorSearch(query) }
 
     private func current() throws -> SQLiteNotesStore {
         try lock.withLock {
-            let observed = try Self.fingerprint(databaseURL)
-            if observed != fingerprint {
-                store = try SQLiteNotesStore(databaseURL: databaseURL, groupContainerURL: groupContainerURL, refresh: true)
-                // Record the fingerprint observed before loading. If Notes changed while
-                // the snapshot loaded, the next call refreshes once more instead of
-                // treating an older snapshot as current.
-                fingerprint = observed
-            }
-            return store
+            if let store, store.indexRevision() == (try indexRevision()) { return store }
+            let fresh = try SQLiteNotesStore(databaseURL: databaseURL, groupContainerURL: groupContainerURL, refresh: true)
+            store = fresh
+            return fresh
         }
     }
 

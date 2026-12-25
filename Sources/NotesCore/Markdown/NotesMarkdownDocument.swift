@@ -107,6 +107,14 @@ public struct NotesMarkdownParagraph: Sendable, Equatable {
 }
 
 public struct NotesMarkdownDocument: Sendable {
+    // A workspace edit uses the visible line endings in Notes. Scope this to
+    // one synchronous request, including validation and both writer paths.
+    // Normal Markdown imports still fold a soft line break into a space.
+    @TaskLocal private static var preserveLineBreaks = false
+    public static func preservingLineBreaks<T>(_ operation: () throws -> T) rethrows -> T {
+        try $preserveLineBreaks.withValue(true, operation: operation)
+    }
+
     private let blocks: [Block]
     public let paragraphs: [NotesMarkdownParagraph]
     public let hasLiteralStyledParagraphHTML: Bool
@@ -435,7 +443,7 @@ private extension NotesMarkdownDocument {
 
     static func inline(_ markup: Markup, style: InlineStyle) -> [NotesMarkdownRun] {
         if let text = markup as? Text { return [run(text.string, style)] }
-        if markup is SoftBreak { return [run(" ", style)] }
+        if markup is SoftBreak { return [run(preserveLineBreaks ? "\n" : " ", style)] }
         if markup is LineBreak { return [run("\n", style)] }
         if let code = markup as? InlineCode { var next = style; next.code = true; return [run(code.code, next)] }
         if markup is Strong { var next = style; next.bold = true; return inlines(markup, style: next) }

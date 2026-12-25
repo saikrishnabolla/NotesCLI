@@ -74,7 +74,7 @@ final class AttachmentMarkupToolTests: XCTestCase {
             "ref": "welcome", "attachment_id": "image-1", "path": file.path, "embedded": true,
         ]))
 
-        XCTAssertEqual(dispatched["ref"] as? String, "welcome")
+        XCTAssertEqual(dispatched["ref"] as? String, "id:welcome")
         XCTAssertEqual(dispatched["attachment_id"] as? String, "image-1")
         XCTAssertEqual(dispatched["embedded"] as? Bool, true)
         XCTAssertEqual(dispatched["_markup_data"] as? Data, payload)
@@ -125,7 +125,7 @@ final class AttachmentMarkupToolTests: XCTestCase {
             "source_ref": "title:Shopping", "source_attachment_id": "image-2",
         ])
 
-        XCTAssertEqual(dispatched["ref"] as? String, "welcome")
-        XCTAssertEqual(dispatched["source_ref"] as? String, "shopping")
+        XCTAssertEqual(dispatched["ref"] as? String, "id:welcome")
+        XCTAssertEqual(dispatched["source_ref"] as? String, "id:shopping")
     }
 }

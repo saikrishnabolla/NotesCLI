@@ -28,7 +28,7 @@ public enum NotesSyncWaiter {
         var lastState: NoteSyncState?
         repeat {
             let store = try SQLiteNotesStore(databaseURL: databaseURL, refresh: true)
-            let summary = try store.summary(stableID ?? ref)
+            let summary = try store.summary(stableID.map { "id:" + $0 } ?? ref)
             stableID = summary.id.uuid; lastState = summary.syncState
             if isAcknowledged(lastState) {
                 return SyncWaitResult(noteID: summary.id.uuid, status: "synced", elapsed: Date().timeIntervalSince(started), state: lastState)

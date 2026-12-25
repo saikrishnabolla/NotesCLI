@@ -105,7 +105,8 @@ struct Capabilities: ParsableCommand {
     @Option(help: "Require full write support for one feature.") var write: String?
     func run() throws {
         if let write { try CapabilityCatalog.requireWrite(write) }
-        let report = CapabilityReporter.report()
+        if options.backendName != "fake" { try options.requireDefaultBackend() }
+        let report = CapabilityReporter.report(checkAccess: options.backendName == "default")
         if options.json { try Output.json(report); return }
         Output.table(["FEATURE", "READ", "WRITE", "REASON", "READ ENGINE", "WRITE ENGINE", "FDA", "AUTOMATION", "SPEECH", "NATIVE"], report.features.map { feature in
             let reasons = feature.reasons.keys.sorted().compactMap { operation in

@@ -79,6 +79,43 @@ private struct ExportManifest: Codable {
     var order: [String] = []
 }
 
+/// The same fields and substitutions drive file names, exported content and the editor preview.
+package enum ExportTemplate {
+    package enum Field: String, CaseIterable, Sendable {
+        case title, body, folder, tags, created, modified, id, account
+
+        package var placeholder: String { "{{\(rawValue)}}" }
+    }
+
+    private static let placeholders = Field.allCases.map { (field: $0, text: $0.placeholder.unicodeScalars) }
+
+    package static func render(_ template: String, summary: NoteSummary, body: String) -> String {
+        let values: [Field: String] = [
+            .title: summary.title, .id: summary.id.uuid,
+            .folder: summary.folderPath.joined(separator: "/"), .account: summary.accountID,
+            .created: summary.created.map { ISO8601DateFormatter().string(from: $0) } ?? "",
+            .modified: summary.modified.map { ISO8601DateFormatter().string(from: $0) } ?? "",
+            .tags: summary.tags.joined(separator: ", "), .body: body,
+        ]
+        // Look ahead only as far as a known placeholder. Never scan inserted values.
+        var input = template.unicodeScalars[...]
+        var output = ""
+        while let start = input.firstIndex(of: "{") {
+            output.unicodeScalars.append(contentsOf: input[..<start])
+            input = input[start...]
+            if let match = placeholders.first(where: { input.starts(with: $0.text) }),
+               let value = values[match.field] {
+                output.append(value)
+                input = input.dropFirst(match.text.count)
+            } else {
+                output.unicodeScalars.append(input.removeFirst())
+            }
+        }
+        output.unicodeScalars.append(contentsOf: input)
+        return output
+    }
+}
+
 public final class NotesExporter {
     let reader: any NotesReading
     let fileManager: FileManager
@@ -92,6 +129,8 @@ public final class NotesExporter {
         let requestedRoot = options.output.standardizedFileURL
         try fileManager.createPrivateDirectory(at: requestedRoot)
         let root = requestedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let snapshot = try (reader as? any IndexSnapshotSource)?.indexSnapshot()
+        let reader: any NotesReading = (snapshot as (any NotesReading)?) ?? self.reader
         let summaries = try reader.notes(NoteQuery(folder: options.folder), sort: options.order.noteSort)
         let accounts = try reader.accounts()
         let manifestURL = root.appendingPathComponent(".notescli-export.json")
@@ -102,7 +141,7 @@ public final class NotesExporter {
 
         for (orderIndex, summary) in summaries.enumerated() {
             var note: Note
-            do { note = try reader.note(summary.id.uuid) }
+            do { note = try snapshot?.note(for: summary) ?? reader.note("id:" + summary.id.uuid) }
             catch let error as NotesError where summary.isLocked || error.code == "body_unavailable" {
                 note = Note(summary: summary, document: nil, attachments: [])
                 report.incomplete.append(ExportIssue(noteID: summary.id.uuid, title: summary.title,
@@ -120,7 +159,7 @@ public final class NotesExporter {
             default: ext = options.format.rawValue
             }
             let stemTemplate = options.filenameTemplate ?? (options.obsidian ? "{{title}}" : "{{title}}--{{id}}")
-            var stem = SafePath.component(render(stemTemplate, summary: summary, body: ""))
+            var stem = SafePath.component(ExportTemplate.render(stemTemplate, summary: summary, body: ""))
             var relative = ([relativeDirectory, stem + "." + ext].filter { !$0.isEmpty }).joined(separator: "/")
             if let owner = pathsInUse[relative], owner != summary.id.uuid {
                 stem += "--" + SafePath.component(summary.id.uuid, limit: 24)
@@ -367,7 +406,7 @@ public final class NotesExporter {
         default:
             body = (note.document.map { NoteRenderer.markdown($0, attachments: note.attachments) } ?? "[Locked note]") + markdownAttachments(note.attachments)
         }
-        if let template { return render(template, summary: summary, body: body) }
+        if let template { return ExportTemplate.render(template, summary: summary, body: body) }
         if format == .html {
             let metadata: [String: Any] = ["id": summary.id.uuid, "title": summary.title,
                 "folder": summary.folderPath, "created": summary.created.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
@@ -379,15 +418,6 @@ public final class NotesExporter {
         let encoder = JSONEncoder()
         func value<T: Encodable>(_ item: T) -> String { String(decoding: (try? encoder.encode(item)) ?? Data("null".utf8), as: UTF8.self) }
         return "---\nid: \(value(summary.id.uuid))\ntitle: \(value(summary.title))\nfolder: \(value(summary.folderPath))\ncreated: \(summary.created.map { ISO8601DateFormatter().string(from: $0) } ?? "null")\nmodified: \(summary.modified.map { ISO8601DateFormatter().string(from: $0) } ?? "null")\ntags: \(value(summary.tags))\n---\n\n\(body)\n"
-    }
-
-    private func render(_ template: String, summary: NoteSummary, body: String) -> String {
-        let values = ["title": summary.title, "id": summary.id.uuid,
-                      "folder": summary.folderPath.joined(separator: "/"), "account": summary.accountID,
-                      "created": summary.created.map { ISO8601DateFormatter().string(from: $0) } ?? "",
-                      "modified": summary.modified.map { ISO8601DateFormatter().string(from: $0) } ?? "",
-                      "tags": summary.tags.joined(separator: ", "), "body": body]
-        return values.reduce(template) { $0.replacingOccurrences(of: "{{\($1.key)}}", with: $1.value) }
     }
 
     private func escapeHTML(_ text: String) -> String {

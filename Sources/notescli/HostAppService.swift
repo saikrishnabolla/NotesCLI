@@ -23,17 +23,32 @@ enum HostAppService {
         FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Library/LaunchAgents/\(plistName)").path)
     }
 
+    private static func executable(_ pid: pid_t) -> URL? {
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let count = proc_pidpath(pid, &path, UInt32(path.count))
+        guard count > 0 else { return nil }
+        let executable = FileManager.default.string(withFileSystemRepresentation: path, length: Int(count))
+        return URL(fileURLWithPath: executable).resolvingSymlinksInPath()
+    }
+
+    // A responsive socket alone can belong to a different copy of the app. A
+    // permission check must never start, stop or register a background job.
+    static func notesAccessReady(job: (String) -> String? = describeJob, program: (pid_t) -> URL? = executable,
+                                 probe: (pid_t) -> Bool? = { CapabilityHostClient.notesAccessReady(expectedPeer: $0) }) -> Bool? {
+        guard let pid = installedProcess(job: job, program: program) else { return nil }
+        return probe(pid)
+    }
+
+    static func installedProcess(job: (String) -> String? = describeJob, program: (pid_t) -> URL? = executable) -> pid_t? {
+        guard let description = job("gui/\(getuid())/\(label)"), let pid = processID(in: description),
+              program(pid)?.path == CapabilityHostPaths.sharedApp.appendingPathComponent(NotesCLIApplication.mainPath).path else { return nil }
+        return pid
+    }
+
     static func runningProgram() -> URL? {
         let service = "gui/\(getuid())/\(label)"
         for attempt in 0..<20 {
-            if let description = describeJob(service), let pid = processID(in: description) {
-                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-                let count = proc_pidpath(pid, &path, UInt32(path.count))
-                if count > 0 {
-                    let executable = FileManager.default.string(withFileSystemRepresentation: path, length: Int(count))
-                    return URL(fileURLWithPath: executable).resolvingSymlinksInPath()
-                }
-            }
+            if let description = describeJob(service), let pid = processID(in: description), let path = executable(pid) { return path }
             if attempt == 4 { HostInstallation.launchctl(["kickstart", service]) }
             Thread.sleep(forTimeInterval: 0.1)
         }
@@ -86,6 +101,7 @@ enum HostAppService {
 
     // ServiceManagement resolves the agent relative to the calling app, not the Homebrew CLI.
     static func runFromApp(_ action: Action) throws {
+        if action != .status { try HostInstallation.requireAccountHome() }
         let service = SMAppService.agent(plistName: plistName)
         switch action {
         case .register:

@@ -10,6 +10,8 @@ public struct NoteID: Hashable, Codable, Sendable, CustomStringConvertible {
         self.uuid = uuid; self.coreDataID = coreDataID; self.shortID = shortID
     }
     public var description: String { uuid }
+    /// Pass this to a reader or writer once a user reference has been resolved.
+    public var reference: String { "id:" + (uuid.isEmpty ? coreDataID ?? "" : uuid) }
 }
 
 public enum NoteReference {
@@ -133,11 +135,13 @@ public struct DefaultNotesLocation: Codable, Sendable, Hashable {
 }
 
 public struct StableCursorPayload: Codable, Sendable, Hashable {
+    public var version: Int?
     public var sort: String
     public var key: String
     public var secondary: String?
     public var id: String
-    public init(sort: String, key: String, secondary: String? = nil, id: String) {
+    public init(sort: String, key: String, secondary: String? = nil, id: String, version: Int? = nil) {
+        self.version = version
         self.sort = sort; self.key = key; self.secondary = secondary; self.id = id
     }
 }

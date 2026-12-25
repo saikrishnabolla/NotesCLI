@@ -63,6 +63,7 @@ struct DrawingAdd: ParsableCommand {
 
     func run() throws {
         let backend = try options.writable()
+        if !write.dryRun { try backend.requireLiveNotes() }
         guard UnifiedNative.nativeAvailable() else { throw NotesError("native_unavailable", "The native Notes framework check failed. Run notescli engine doctor --json.") }
         let target = try backend.reader.note(note), drawing = try input.load()
         let arguments = input.journalArguments.merging([
@@ -71,18 +72,18 @@ struct DrawingAdd: ParsableCommand {
         let plan = DryRunPlan(operation: "drawingAdd", target: target.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(target), engine: "native")
         var captured: NativeAttachmentResult?
-        let result = try SafetyExecutor.run(options: write, operation: "drawingAdd", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "drawingAdd", arguments: arguments,
             note: target, allowedPaths: [target.summary.folderPath], plan: plan) {
                 let value: NativeAttachmentResult
                 if legacy {
                     value = try NativeNotesWriter().insertLegacyDrawing(
-                        target.summary.id.uuid,
+                        target.summary.id.reference,
                         records: PaperStrokeRecord.records([drawing]).map(LegacyDrawingStrokeRecord.init),
                         position: nil,
                         allowShared: write.allowShared
                     )
                 } else {
-                    value = try NativeNotesWriter().insertDrawing(target.summary.id.uuid, drawing: drawing,
+                    value = try NativeNotesWriter().insertDrawing(target.summary.id.reference, drawing: drawing,
                                                                   position: nil, allowShared: write.allowShared)
                 }
                 captured = value
@@ -106,6 +107,7 @@ struct DrawingCreate: ParsableCommand {
 
     func run() throws {
         let backend = try options.writable()
+        if !write.dryRun { try backend.requireLiveNotes() }
         guard UnifiedNative.nativeAvailable() else { throw NotesError("native_unavailable", "The native Notes framework check failed. Run notescli engine doctor --json.") }
         let drawing = try input.load()
         let paths = try SafetyExecutor.folderPath(folder, reader: backend.reader).map { [$0] } ?? []
@@ -113,7 +115,7 @@ struct DrawingCreate: ParsableCommand {
         let plan = DryRunPlan(operation: "drawingCreate", target: title, arguments: arguments,
                               resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: ""), engine: "native")
         var captured: NativeCreateResult?
-        let result = try SafetyExecutor.run(options: write, operation: "drawingCreate", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "drawingCreate", arguments: arguments,
             allowedPaths: paths, plan: plan) {
                 let value = try NativeNotesWriter().createDrawingNote(title: title, folder: folder, drawing: drawing,
                                                                       allowShared: write.allowShared)
@@ -140,8 +142,10 @@ struct DrawingExport: ParsableCommand {
 
     func run() throws {
         guard UnifiedNative.nativeAvailable() else { throw NotesError("native_unavailable", "The native Notes framework check failed. Run notescli engine doctor --json.") }
-        let stableID = try options.backends().reader.summary(note).id.uuid
-        let attachments = try NativeNotesWriter().paperDrawings(stableID, attachmentID: attachment)
+        let backend = try options.backends()
+        try backend.requireLiveNotes()
+        let reference = try backend.reader.summary(note).id.reference
+        let attachments = try NativeNotesWriter().paperDrawings(reference, attachmentID: attachment)
         let drawings = attachments.flatMap(\.drawings)
         let data: Data
         switch format {

@@ -71,7 +71,7 @@ final class NativeTests: XCTestCase {
     func testCommittedFollowUpFailureReturnsUnknownWithOperationID() throws {
         let context = try inMemoryContext()
         var writer: NativeNotesWriter!
-        writer = NativeNotesWriter(operationID: { "operation-123" }, contextProvider: { context })
+        writer = NativeNotesWriter(operationID: { "operation-123" }, contextProvider: { context }, contractProvider: { .fixture() })
 
         let result = try writer.performWrite(features: [.core]) { _ in
             writer.operation?.committed = true
@@ -197,7 +197,7 @@ final class NativeTests: XCTestCase {
     func testNativeTransactionRunsManagedObjectWorkOnContextQueue() throws {
         let context = try inMemoryContext()
         var writer: NativeNotesWriter!
-        writer = NativeNotesWriter(operationID: { "operation-queue" }, contextProvider: { context })
+        writer = NativeNotesWriter(operationID: { "operation-queue" }, contextProvider: { context }, contractProvider: { .fixture() })
 
         _ = try writer.performWrite(features: [.core]) { context in
             let object = NSEntityDescription.insertNewObject(forEntityName: "Item", into: context)
@@ -224,7 +224,7 @@ final class NativeTests: XCTestCase {
             try context.save()
             XCTAssertFalse(context.registeredObjects.isEmpty)
         }
-        let writer = NativeNotesWriter(operationID: { "operation-reset" }, contextProvider: { context })
+        let writer = NativeNotesWriter(operationID: { "operation-reset" }, contextProvider: { context }, contractProvider: { .fixture() })
 
         _ = try writer.performWrite(features: [.core]) { context in
             XCTAssertTrue(context.registeredObjects.isEmpty)
@@ -257,7 +257,7 @@ final class NativeTests: XCTestCase {
         let context = try inMemoryContext()
         var writer: NativeNotesWriter!
         let flag = QueueTurnFlag()
-        writer = NativeNotesWriter(operationID: { "operation-readback" }, contextProvider: { context })
+        writer = NativeNotesWriter(operationID: { "operation-readback" }, contextProvider: { context }, contractProvider: { .fixture() })
 
         let result = try writer.performWriteWithFreshReadback(features: [.core], transaction: { context in
             context.perform { flag.observed = true }
@@ -487,7 +487,14 @@ final class NativeTests: XCTestCase {
         XCTAssertEqual(report.classes["CalculateResult"]?.selectors["-formattedResult"], true)
         XCTAssertEqual(report.classes["ICAttachmentAudioModel"]?.selectors["-deleteSummaryAndReturnError:"], true)
         XCTAssertTrue(report.missingCore.isEmpty, report.missingCore.joined(separator: ", "))
-        XCTAssertTrue(report.usable)
+        let failures = try XCTUnwrap(report.contract).feature(.core).failures
+        let unreadable = failures.filter { $0.kind == .column && ["ZICCLOUDSYNCINGOBJECT", "ZICNOTEDATA"].contains($0.name) }
+        if !unreadable.isEmpty && ProcessInfo.processInfo.environment["NOTESCLI_LIVE_TESTS"] != "1" {
+            XCTAssertEqual(failures, unreadable)
+            XCTAssertFalse(report.usable, "Native writes must fail closed when the schema is unavailable")
+        } else {
+            XCTAssertTrue(report.usable, "\(failures)")
+        }
         if version.majorVersion >= 27 {
             XCTAssertTrue(report.missing.isEmpty, report.missing.joined(separator: ", "))
         }

@@ -11,6 +11,7 @@ public struct NoteQuery: Sendable {
     public var modifiedBefore: Date?
     public var attachmentKinds: [String]
     public var limit: Int?
+    public var afterModified: (referenceSeconds: Double, id: String)?
     public init(folder: String? = nil, account: String? = nil, text: String? = nil, includeDeleted: Bool = false,
                 pinnedOnly: Bool = false, tag: String? = nil, modifiedAfter: Date? = nil, modifiedBefore: Date? = nil,
                 limit: Int? = nil, attachmentKinds: [String] = []) {
@@ -27,6 +28,17 @@ public enum NoteTitleOrder {
     }
 }
 
+/// Readers with a durable change token can skip unchanged index updates.
+public protocol IndexSnapshotSource: NotesReading {
+    func indexRevision() throws -> String
+    func indexSnapshot() throws -> any IndexSnapshot
+}
+
+public protocol IndexSnapshot: IndexSnapshotSource {
+    func indexDetails(_ summary: NoteSummary) -> String
+    func note(for summary: NoteSummary) throws -> Note
+}
+
 /// Read side. Implemented by NotesStore (NoteStore.sqlite, read-only).
 public protocol NotesReading: Sendable {
     func accounts() throws -> [Account]
@@ -36,6 +48,8 @@ public protocol NotesReading: Sendable {
     func editorSearch(_ query: EditorSearchQuery) throws -> [EditorSearchMatch]
     /// Accepts #number, legacy n-number/bare number, UUID, x-coredata id, or exact title.
     func note(_ ref: String) throws -> Note
+    /// Readers with a time-based cache must refresh before validating a write.
+    func noteForWriteCheck(id: String) throws -> Note
     func tags() throws -> [String: Int]
     func notes(_ query: NoteQuery, sort: NoteSort) throws -> [NoteSummary]
     func summary(_ ref: String) throws -> NoteSummary
@@ -47,6 +61,8 @@ public protocol NotesReading: Sendable {
 }
 
 public extension NotesReading {
+    func noteForWriteCheck(id: String) throws -> Note { try note("id:" + id) }
+
     func editorSearch(_ query: EditorSearchQuery) throws -> [EditorSearchMatch] {
         try notes(.init()).compactMap { summary in
             let id = EditorSearchQuery.identity(summary)
@@ -100,7 +116,7 @@ public extension NotesReading {
     func backlinks(_ ref: String) throws -> [NoteSummary] {
         let target = try summary(ref).id.uuid
         return try notes(NoteQuery()).filter { candidate in
-            guard let note = try? note(candidate.id.uuid) else { return false }
+            guard !candidate.isLocked, let note = try? note("id:" + candidate.id.uuid) else { return false }
             return note.document?.runs.contains { $0.attachment?.url?.contains(target) == true } == true
         }
     }
@@ -110,7 +126,7 @@ public extension NotesReading {
     func attachmentKindCounts() throws -> [String: Int] {
         var counts: [String: Int] = [:]
         for summary in try notes(NoteQuery(includeDeleted: true)) where !summary.isLocked {
-            for attachment in (try? attachments(summary.id.uuid)) ?? [] { counts[attachment.kind, default: 0] += 1 }
+            for attachment in (try? attachments("id:" + summary.id.uuid)) ?? [] { counts[attachment.kind, default: 0] += 1 }
         }
         return counts
     }

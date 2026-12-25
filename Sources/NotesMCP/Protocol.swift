@@ -5,6 +5,29 @@ public enum MCPToolExposureProfile: Sendable {
     case remote
 }
 
+public enum MCPToolMode: String, Codable, CaseIterable, Sendable {
+    case essential, standard, advanced
+
+    private static let essentialNames: Set<String> = [
+        "list_accounts", "list_folders", "list_notes", "search_notes", "query_notes", "get_note", "list_tags",
+        "list_attachments", "get_attachment", "get_write_policy", "get_deeplink", "create_note", "append_to_note",
+        "update_note", "rename_note", "move_note", "undo", "attach_upload"
+    ]
+    private static let standardNames = essentialNames.union([
+        "get_notes", "get_stats", "list_backlinks", "list_smart_folders", "related_notes", "count_notes", "index_status",
+        "recording_transcript", "table_get", "create_folder", "delete_note", "revert", "pin_note", "unpin_note",
+        "tag_add", "tag_remove", "checklist_list", "checklist_add", "checklist_toggle", "replace_text",
+        "prepend_to_note", "insert_under_heading", "replace_section", "history", "diff"
+    ])
+    func includes(_ name: String) -> Bool {
+        switch self {
+        case .essential: Self.essentialNames.contains(name)
+        case .standard: Self.standardNames.contains(name)
+        case .advanced: true
+        }
+    }
+}
+
 public enum MCPProtocol {
     public static let modernVersion = "2026-07-28"
     public static let legacyVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -13,6 +36,9 @@ public enum MCPProtocol {
     public static let clientCapabilitiesKey = "io.modelcontextprotocol/clientCapabilities"
     public static let serverInfoKey = "io.modelcontextprotocol/serverInfo"
     public static let appsExtension = "io.modelcontextprotocol/ui"
+    public static let tasksExtension = "io.modelcontextprotocol/tasks"
+    public static let skillsExtension = "io.modelcontextprotocol/skills"
+    public static let filesExtension = "io.modelcontextprotocol/files"
     public static let appsMIMEType = "text/html;profile=mcp-app"
     public static let widgetURI = "ui://notescli/notes-v1.html"
     public static let unsupportedVersionError = -32022
@@ -56,6 +82,7 @@ public enum MCPProtocol {
 public final class MCPRequestCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var writeStarted = false
 
     public var isCancelled: Bool {
         lock.lock()
@@ -67,6 +94,23 @@ public final class MCPRequestCancellation: @unchecked Sendable {
         lock.lock()
         cancelled = true
         lock.unlock()
+    }
+
+    /// A queued write is safe to cancel. Once it starts, always report its actual outcome.
+    func startWrite() -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+            writeStarted = true
+            return true
+        }
+    }
+
+    func requestTaskCancellation() -> Bool {
+        lock.withLock {
+            guard !writeStarted else { return false }
+            cancelled = true
+            return true
+        }
     }
 }
 
@@ -154,6 +198,10 @@ struct MCPRequestContext {
     let legacyAliases: Bool
     let capabilities: [String: Any]
     let cancellation: MCPRequestCancellation
+    func settings(for name: String) -> [String: Any]? {
+        guard era == .modern else { return nil }
+        return (capabilities["extensions"] as? [String: Any])?[name] as? [String: Any]
+    }
 }
 
 struct MCPRPCError: Error, @unchecked Sendable {

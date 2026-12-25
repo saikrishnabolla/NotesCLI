@@ -4,6 +4,36 @@ import XCTest
 @testable import notescli
 
 final class HostInstallationTests: XCTestCase {
+    func testInstallerRefusesDowngradesBeforeChangingAnyService() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let contents = root.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try HostInstallation.requireNoDowngrade(at: root))
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "1.10.2", "CFBundleVersion": "1"], format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        for version in ["1.9.99", "1.10.1", "0.99.0"] {
+            XCTAssertThrowsError(try HostInstallation.requireNoDowngrade(at: root, version: version)) {
+                XCTAssertEqual(($0 as? NotesError)?.code, "host_downgrade")
+            }
+        }
+        for version in ["1.10.2", "1.10.10", "2.0.0"] {
+            XCTAssertNoThrow(try HostInstallation.requireNoDowngrade(at: root, version: version))
+        }
+    }
+
+    func testRemovalIncludesAServiceWaitingForApprovalWithoutASocket() throws {
+        for state in [HostAppService.State.approval, .enabled] {
+            let action = try XCTUnwrap(SetupRemoval.backgroundService(state, dryRun: true))
+            XCTAssertEqual(action.status, "would_remove")
+            XCTAssertEqual(action.item, "Notes CLI background service")
+            XCTAssertEqual(SetupRemoval.backgroundService(state, dryRun: false)?.status, "removed")
+        }
+        for state in [HostAppService.State.notFound, .notRegistered] {
+            XCTAssertNil(SetupRemoval.backgroundService(state, dryRun: true))
+        }
+    }
+
     func testLaunchdProcessIDIgnoresNestedAndInvalidPIDs() {
         XCTAssertEqual(HostAppService.processID(in: "\t\tpid = 91\n\tpid = 42\n"), 42)
         XCTAssertNil(HostAppService.processID(in: "\tpid = 0\n\t\tpid = 91\n"))

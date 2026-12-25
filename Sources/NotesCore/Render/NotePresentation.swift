@@ -81,23 +81,35 @@ public enum NotePresentation {
         }
         return value
     }
+    /// Include the original revision in command output without changing stored notes
+    /// or the JSON text paged by get_note (which returns its revision separately).
+    public struct JSONNote: Encodable {
+        let summary: NoteSummary
+        let document: NoteDocument?
+        let attachments: [Attachment]
+        let revision: String?
+
+        public init(_ note: Note, attachments includeAttachments: Bool, includeRevision: Bool) {
+            summary = note.summary
+            revision = includeRevision ? NoteRevision.value(note) : nil
+            attachments = includeAttachments ? note.attachments : []
+            var body = note.document
+            if !includeAttachments, var runs = body?.runs {
+                for index in runs.indices { runs[index].attachment = nil }
+                body?.runs = runs
+            }
+            document = body
+        }
+    }
+
     public static func render(_ note: Note, format: String, attachments: Bool = true) throws -> String {
         if format == "json" {
-            var n = note
-            if !attachments {
-                n.attachments = []
-                if var document = n.document {
-                    document.runs = document.runs.map { run in
-                        var run = run; run.attachment = nil; return run
-                    }
-                    n.document = document
-                }
-            }
-            return String(decoding: try json(n), as: UTF8.self)
+            return String(decoding: try json(JSONNote(note, attachments: attachments, includeRevision: false)), as: UTF8.self)
         }
         guard ["markdown", "text", "html"].contains(format) else { throw NotesError("invalid_format", "Use markdown, text, html, or json.") }
         guard let doc = note.document else { return format == "html" ? "<p>[Locked note]</p>" : "[Locked note]" }
-        let attachmentMap = Dictionary(uniqueKeysWithValues: note.attachments.map { ($0.id, $0) })
+        let attachmentMap = Dictionary(note.attachments.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var renderedTables = Set<String>()
         let ns = doc.text as NSString
         var offset = 0, pieces: [Piece] = []
         for run in doc.runs {
@@ -126,6 +138,14 @@ public enum NotePresentation {
             if format == "html" {
                 part = inline(group, html: true)
             } else if format == "markdown" {
+                // A Notes table is an inline object. Render it where its marker occurs,
+                // with the same cell formatting and escaping as a Markdown export.
+                if attachments, let ref = run.attachment, part.contains("\u{fffc}"),
+                   let table = NoteRenderer.markdownTable(ref, in: doc) {
+                    body += part.replacingOccurrences(of: "\u{fffc}", with: table)
+                    renderedTables.insert(ref.id)
+                    continue
+                }
                 let trailingNewlines = String(part.reversed().prefix { $0 == "\n" || $0 == "\r" }.reversed())
                 part.removeLast(trailingNewlines.count)
                 var paragraphs = part.components(separatedBy: "\n").map { paragraph in
@@ -159,7 +179,7 @@ public enum NotePresentation {
         if !attachments { body = body.replacingOccurrences(of: "\u{fffc}", with: "") }
         if format == "html" { body = "<div>" + body.replacingOccurrences(of: "\n", with: "<br>\n") + "</div>" }
         if attachments {
-            for a in note.attachments {
+            for a in note.attachments where !renderedTables.contains(a.id) {
                 let label = a.filename ?? a.title ?? a.id
                 let location = a.filePath.map { path in
                     if path.hasPrefix("/") { return URL(fileURLWithPath: path).absoluteString }

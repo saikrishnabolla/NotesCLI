@@ -85,8 +85,10 @@ public final class HTTPMCPServer: @unchecked Sendable {
         let descriptor: Int32
         let source: DispatchSourceRead
         let endpoint: HTTPMCPEndpoint
-        let cancelled: DispatchSemaphore
+        let workers: DispatchGroup
     }
+
+    private enum ConnectionPhase { case socketIO, handling }
 
     private enum ReadFailure: Error {
         case timeout
@@ -134,6 +136,7 @@ public final class HTTPMCPServer: @unchecked Sendable {
     }
 
     private let configuration: Configuration
+    private let uploads: MCPUploads?
     private let handlerFactory: HandlerFactory
     private let stateLock = NSLock()
     private let sessionLock = NSLock()
@@ -141,17 +144,24 @@ public final class HTTPMCPServer: @unchecked Sendable {
     private let connectionQueue = DispatchQueue(label: "notescli.mcp.http.connections", attributes: .concurrent)
     private let connectionSlots: DispatchSemaphore
     private var running: RunningState?
-    private var activeConnections: Set<Int32> = []
+    private var stopping: DispatchGroup?
+    private var connections: [Int32: ConnectionPhase] = [:]
     private var sessions: [String: Session] = [:]
 
-    public init(configuration: Configuration, handlerFactory: @escaping HandlerFactory) {
+    public init(configuration: Configuration, uploads: MCPUploads? = nil, handlerFactory: @escaping HandlerFactory) {
         self.configuration = configuration
+        self.uploads = uploads
         self.handlerFactory = handlerFactory
         self.connectionSlots = DispatchSemaphore(value: configuration.maximumConcurrentConnections)
     }
 
     deinit {
-        stop()
+        // Workers retain the server. The last release can be on the accept
+        // queue itself, where waiting for the cancellation handler would deadlock.
+        if let running {
+            running.source.cancel()
+            uploads?.removeAll()
+        }
     }
 
     @discardableResult
@@ -159,6 +169,7 @@ public final class HTTPMCPServer: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         if let running { return running.endpoint }
+        guard stopping == nil else { throw POSIXError(.EBUSY) }
 
         let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw POSIXError(Self.posixCode()) }
@@ -201,33 +212,48 @@ public final class HTTPMCPServer: @unchecked Sendable {
 
         let endpoint = HTTPMCPEndpoint(host: "127.0.0.1", port: UInt16(bigEndian: bound.sin_port))
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: acceptQueue)
-        let cancelled = DispatchSemaphore(value: 0)
+        let workers = DispatchGroup()
+        workers.enter()
         source.setEventHandler { [weak self] in self?.acceptAvailableConnections() }
         source.setCancelHandler {
             Darwin.close(descriptor)
-            cancelled.signal()
+            workers.leave()
         }
-        running = RunningState(descriptor: descriptor, source: source, endpoint: endpoint, cancelled: cancelled)
+        running = RunningState(descriptor: descriptor, source: source, endpoint: endpoint, workers: workers)
         shouldClose = false
         source.resume()
         return endpoint
     }
 
     public func stop() {
-        stateLock.lock()
-        guard let state = running else {
-            stateLock.unlock()
-            return
+        let workers = stateLock.withLock { () -> DispatchGroup? in
+            guard let state = running else { return stopping }
+            running = nil
+            stopping = state.workers
+            Darwin.shutdown(state.descriptor, SHUT_RDWR)
+            state.source.cancel()
+            // Interrupt stalled reads and sends. Closing a handler's socket here
+            // would turn shutdown into a client cancellation during a write.
+            for (descriptor, phase) in connections where phase == .socketIO {
+                Darwin.shutdown(descriptor, SHUT_RDWR)
+            }
+            return state.workers
         }
-        running = nil
-        let connections = activeConnections
-        stateLock.unlock()
+        guard let workers else { return }
 
-        Darwin.shutdown(state.descriptor, SHUT_RDWR)
-        state.source.cancel()
-        for descriptor in connections { Darwin.shutdown(descriptor, SHUT_RDWR) }
-        _ = state.cancelled.wait(timeout: .now() + 2)
-        sessionLock.withLock { sessions.removeAll() }
+        if Thread.isMainThread {
+            let drained = DispatchSemaphore(value: 0)
+            workers.notify(queue: .global()) { drained.signal() }
+            MCPRunLoopWaiter.wait(for: drained)
+        } else {
+            workers.wait()
+        }
+        stateLock.withLock {
+            guard stopping === workers else { return }
+            sessionLock.withLock { sessions.removeAll() }
+            uploads?.removeAll()
+            stopping = nil
+        }
     }
 
     public var localEndpoint: HTTPMCPEndpoint? {
@@ -269,16 +295,25 @@ public final class HTTPMCPServer: @unchecked Sendable {
                 Darwin.close(descriptor)
                 continue
             }
-            _ = stateLock.withLock { activeConnections.insert(descriptor) }
-            connectionQueue.async { [self] in
+            guard let workers = stateLock.withLock({ () -> DispatchGroup? in
+                guard let running else { return nil }
+                connections[descriptor] = .socketIO
+                return running.workers
+            }) else {
+                connectionSlots.signal()
+                Darwin.close(descriptor)
+                return
+            }
+            // The listener stays in the group until this accept callback returns.
+            connectionQueue.async(group: workers) { [self] in
                 processConnection(descriptor)
                 Self.drainAvailableInput(
                     descriptor,
                     limit: configuration.maximumHeaderBytes + configuration.maximumBodyBytes
                 )
                 Darwin.shutdown(descriptor, SHUT_WR)
+                stateLock.withLock { connections[descriptor] = nil }
                 Darwin.close(descriptor)
-                _ = stateLock.withLock { activeConnections.remove(descriptor) }
                 connectionSlots.signal()
             }
         }
@@ -288,7 +323,17 @@ public final class HTTPMCPServer: @unchecked Sendable {
         stateLock.withLock { running?.descriptor ?? -1 }
     }
 
-    private func processConnection(_ descriptor: Int32) {
+    private func beginHandling(_ descriptor: Int32) -> Bool {
+        stateLock.withLock {
+            // A real disconnect can still cancel an admitted modern request.
+            if connections[descriptor] == .handling { return true }
+            guard stopping == nil else { return false }
+            if connections[descriptor] != nil { connections[descriptor] = .handling }
+            return true
+        }
+    }
+
+    func processConnection(_ descriptor: Int32) {
         let headData: Data
         do {
             headData = try readRequestHead(descriptor)
@@ -332,12 +377,14 @@ public final class HTTPMCPServer: @unchecked Sendable {
             return
         }
 
-        guard Self.isMCPPath(Self.path(of: head.target)) else {
+        let uploadID = uploads?.uploadID(for: head.target)
+        guard uploadID != nil || Self.isMCPPath(Self.path(of: head.target)) else {
             Self.sendResponse(descriptor, status: 404, body: Self.errorBody(code: -32601, message: "Not found"))
             return
         }
 
-        switch configuration.authorizationPolicy.evaluate(head.headers, bearerToken: configuration.tokenProvider()) {
+        let token = configuration.tokenProvider()
+        switch configuration.authorizationPolicy.evaluate(head.headers, bearerToken: token) {
         case .allowed:
             break
         case .unauthorized:
@@ -353,8 +400,9 @@ public final class HTTPMCPServer: @unchecked Sendable {
             return
         }
 
-        guard head.method == "POST" else {
-            Self.sendResponse(descriptor, status: 405, body: Self.errorBody(code: -32600, message: "Method not allowed"), headers: ["Allow": "POST"])
+        let allowedMethod = uploadID == nil ? "POST" : "PUT"
+        guard head.method == allowedMethod else {
+            Self.sendResponse(descriptor, status: 405, body: Self.errorBody(code: -32600, message: "Method not allowed"), headers: ["Allow": allowedMethod])
             return
         }
         guard head.headers.values(named: "transfer-encoding").isEmpty,
@@ -364,6 +412,31 @@ public final class HTTPMCPServer: @unchecked Sendable {
         }
         guard let length = Self.contentLength(head.headers) else {
             Self.sendResponse(descriptor, status: 411, body: Self.errorBody(code: -32600, message: "Content-Length required"))
+            return
+        }
+        if let uploadID, let uploads {
+            guard length <= MCPUploads.uploadLimit else {
+                Self.sendResponse(descriptor, status: 413, body: nil)
+                return
+            }
+            guard head.headers.singleValue(named: "content-type") == "application/octet-stream",
+                  head.headers.values(named: "content-encoding").isEmpty,
+                  head.headers.values(named: "content-range").isEmpty else {
+                Self.sendResponse(descriptor, status: 415, body: nil)
+                return
+            }
+            do {
+                let status = try MCPUploads.authenticated(token: token) {
+                    try uploads.receive(id: uploadID, length: length) {
+                        try readExactly(descriptor, count: length, timeout: configuration.bodyTimeout)
+                    }
+                }
+                Self.sendResponse(descriptor, status: status, body: nil)
+            } catch ReadFailure.timeout {
+                Self.sendResponse(descriptor, status: 408, body: nil)
+            } catch {
+                Self.sendResponse(descriptor, status: 400, body: nil)
+            }
             return
         }
         guard length <= configuration.maximumBodyBytes else {
@@ -420,6 +493,7 @@ public final class HTTPMCPServer: @unchecked Sendable {
                     return
                 }
                 let sessionHandler = handlerFactory()
+                guard beginHandling(descriptor) else { return }
                 response = sessionHandler(request)
                 if request["id"] != nil, response?["error"] == nil {
                     guard let established = storeSession(handler: sessionHandler) else {
@@ -442,30 +516,39 @@ public final class HTTPMCPServer: @unchecked Sendable {
                                       body: Self.errorBody(code: -32021, message: "MCP session not found"))
                     return
                 }
+                defer { releaseSession(suppliedSessionID) }
+                guard beginHandling(descriptor) else { return }
                 response = sessionHandler(request)
-                releaseSession(suppliedSessionID)
             }
         } else {
-            let invocation = runModernRequest(handler: handlerFactory(), request: request, descriptor: descriptor)
+            let handler = handlerFactory()
+            let invocation = runModernRequest(handler: { [self] request in
+                guard beginHandling(descriptor) else { return nil }
+                return MCPUploads.authenticated(token: token) { handler(request) }
+            }, request: request, descriptor: descriptor)
             response = invocation.response
             if invocation.disconnected { return }
+        }
+        // Once shutdown has started there is no later shutdown() to interrupt
+        // a blocked send. Deliver as much of the result as the client can take.
+        let sendFlags: Int32 = stateLock.withLock {
+            if connections[descriptor] != nil { connections[descriptor] = .socketIO }
+            return stopping == nil ? 0 : MSG_DONTWAIT
         }
         let responseVersion = ((response?["result"] as? [String: Any])?["protocolVersion"] as? String) ?? protocolVersion
         var protocolHeaders = ["MCP-Protocol-Version": responseVersion]
         if let sessionID { protocolHeaders["Mcp-Session-Id"] = sessionID }
-        if request["id"] == nil {
-            Self.sendResponse(descriptor, status: 202, body: nil, headers: protocolHeaders)
-            return
-        }
-        guard let response else {
-            Self.sendResponse(descriptor, status: 202, body: nil, headers: protocolHeaders)
+        guard request["id"] != nil, let response else {
+            Self.sendResponse(descriptor, status: 202, body: nil, headers: protocolHeaders, flags: sendFlags)
             return
         }
         guard JSONSerialization.isValidJSONObject(response), let responseData = Self.jsonData(response) else {
-            Self.sendResponse(descriptor, status: 500, body: Self.errorBody(code: -32603, message: "Internal error"), headers: protocolHeaders)
+            Self.sendResponse(descriptor, status: 500, body: Self.errorBody(code: -32603, message: "Internal error"),
+                              headers: protocolHeaders, flags: sendFlags)
             return
         }
-        Self.sendResponse(descriptor, status: Self.httpStatus(for: response), body: responseData, headers: protocolHeaders)
+        Self.sendResponse(descriptor, status: Self.httpStatus(for: response), body: responseData,
+                          headers: protocolHeaders, flags: sendFlags)
     }
 
     private func runModernRequest(handler: @escaping Handler, request: [String: Any], descriptor: Int32)
@@ -710,19 +793,28 @@ public final class HTTPMCPServer: @unchecked Sendable {
         guard bodyVersion == MCPProtocol.modernVersion,
               headerVersion == bodyVersion,
               headers.singleValue(named: "mcp-method") == method else { return nil }
-        let bodyName: String?
+        let field: String
         switch method {
         case "tools/call", "prompts/get":
-            bodyName = params["name"] as? String
+            field = "name"
         case "resources/read":
-            bodyName = params["uri"] as? String
+            field = "uri"
+        case "tasks/get", "tasks/update", "tasks/cancel":
+            field = "taskId"
         default:
-            bodyName = nil
+            return headers.values(named: "mcp-name").isEmpty ? bodyVersion : nil
         }
-        if let bodyName {
-            return headers.singleValue(named: "mcp-name") == bodyName ? bodyVersion : nil
+        guard let bodyName = params[field] as? String, !bodyName.isEmpty,
+              let header = headers.singleValue(named: "mcp-name") else { return nil }
+        if header.hasPrefix("=?base64?"), header.hasSuffix("?=") {
+            let encoded = String(header.dropFirst(9).dropLast(2))
+            guard let decoded = Data(base64Encoded: encoded), decoded.base64EncodedString() == encoded,
+                  decoded.elementsEqual(bodyName.utf8) else { return nil }
+        } else {
+            guard header.utf8.allSatisfy({ (0x20...0x7E).contains($0) }),
+                  header.utf8.elementsEqual(bodyName.utf8) else { return nil }
         }
-        return headers.values(named: "mcp-name").isEmpty ? bodyVersion : nil
+        return bodyVersion
     }
 
     private static func path(of target: String) -> String {
@@ -762,11 +854,13 @@ public final class HTTPMCPServer: @unchecked Sendable {
         _ descriptor: Int32,
         status: Int,
         body: Data?,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        flags: Int32 = 0
     ) {
         let reason: String
         switch status {
         case 200: reason = "OK"
+        case 201: reason = "Created"
         case 202: reason = "Accepted"
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
@@ -775,6 +869,7 @@ public final class HTTPMCPServer: @unchecked Sendable {
         case 405: reason = "Method Not Allowed"
         case 406: reason = "Not Acceptable"
         case 408: reason = "Request Timeout"
+        case 409: reason = "Conflict"
         case 411: reason = "Length Required"
         case 413: reason = "Content Too Large"
         case 415: reason = "Unsupported Media Type"
@@ -797,7 +892,7 @@ public final class HTTPMCPServer: @unchecked Sendable {
             guard let base = rawBuffer.baseAddress else { return }
             var sent = 0
             while sent < rawBuffer.count {
-                let count = Darwin.send(descriptor, base.advanced(by: sent), rawBuffer.count - sent, 0)
+                let count = Darwin.send(descriptor, base.advanced(by: sent), rawBuffer.count - sent, flags)
                 if count > 0 {
                     sent += count
                 } else if count < 0, errno == EINTR {

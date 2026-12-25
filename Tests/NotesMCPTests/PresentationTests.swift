@@ -57,6 +57,15 @@ final class PresentationTests: XCTestCase {
         XCTAssertTrue(decoded.attachments.isEmpty)
         XCTAssertEqual(decoded.document?.runs.map(\.length), [5, 5, 1])
         XCTAssertNil(decoded.document?.runs.last?.attachment)
+        let filtered = NotePresentation.JSONNote(note, attachments: false, includeRevision: true)
+        let value = try XCTUnwrap(NotePresentation.object(filtered) as? [String: Any])
+        XCTAssertEqual(value["revision"] as? String, NoteRevision.value(note))
+        XCTAssertFalse(String(decoding: try NotePresentation.json(filtered), as: UTF8.self).contains("example.txt"))
+        XCTAssertEqual(note.document?.runs.last?.attachment?.id, "a")
+        XCTAssertFalse(json.contains("\"revision\""))
+        let stored = try NotePresentation.json(note)
+        XCTAssertNil(try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [String: Any])["revision"])
+        XCTAssertEqual(try NotePresentation.render(note, format: "json"), String(decoding: stored, as: UTF8.self))
     }
     private struct JSONNote: Decodable {
         let document: NoteDocument?

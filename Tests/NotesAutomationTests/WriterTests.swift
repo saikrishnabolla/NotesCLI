@@ -36,6 +36,22 @@ final class WriterTests: XCTestCase {
         XCTAssertEqual(payload["html"], "<p><strong>&lt;&amp;&gt;</strong></p>")
         XCTAssertEqual(payload["folder"], "A > B")
     }
+    func testWorkspaceLineBreaksReachTheScriptingWriterOnlyForTheRequestedEdit() throws {
+        let runner = StubRunner(Array(repeating: ScriptOutput(stdout: "{}"), count: 3))
+        let writer = ScriptingNotesWriter(runner: runner)
+        let text = "Line **one**\nLine two"
+        try NotesMarkdownDocument.preservingLineBreaks {
+            _ = try writer.replaceBody(id, markdown: text)
+            _ = try writer.appendToNote(id, markdown: text)
+        }
+        _ = try writer.appendToNote(id, markdown: text)
+        let html = try runner.calls.map { call in
+            try JSONDecoder().decode([String: String].self, from: Data(call.arguments[0].utf8))["html"]
+        }
+        let edited = "<p>Line <strong>one</strong><br>Line two</p>"
+        XCTAssertEqual(html, [edited, edited, "<p>Line <strong>one</strong> Line two</p>"])
+    }
+
     func testTimeoutNeverRetriesOrVerifies() throws {
         let runner = StubRunner([ScriptOutput(timedOut: true)])
         let writer = ScriptingNotesWriter(runner: runner, verifier: { _ in XCTFail("Must not verify unknown writes"); return WriteVerificationResult(outcome: .verified) })
@@ -83,6 +99,20 @@ final class WriterTests: XCTestCase {
         XCTAssertEqual(result.folderID, "x-coredata://moved-folder")
         XCTAssertTrue(result.message?.contains("could not complete its response") == true)
     }
+    func testExplicitIDsKeepBothIdentitiesThroughVerification() throws {
+        let uuid = UUID().uuidString, coreDataID = id
+        let runner = StubRunner([ScriptOutput(stdout: "{}"), ScriptOutput(stdout: "{}")])
+        let writer = ScriptingNotesWriter(runner: runner, resolver: { ref in
+            XCTAssertEqual(ref, "id:" + uuid)
+            return coreDataID
+        })
+        let noteID = NoteID(uuid: uuid, coreDataID: coreDataID)
+        XCTAssertEqual(try writer.renameNote(noteID.reference, title: "Changed").noteID, noteID)
+        let limited = NoteID(uuid: "", coreDataID: coreDataID)
+        XCTAssertEqual(try writer.renameNote(limited.reference, title: "Changed again").noteID, limited)
+        XCTAssertEqual(runner.calls.count, 2)
+    }
+
     func testResolver() throws {
         let runner = StubRunner([ScriptOutput(stdout: "{}")])
         let writer = ScriptingNotesWriter(runner: runner, resolver: { _ in "x-coredata://synthetic/ICNote/p123" })

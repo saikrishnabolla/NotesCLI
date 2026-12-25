@@ -39,7 +39,7 @@ public final class InMemoryNotes: NotesReading, NotesWriting, @unchecked Sendabl
         return matches[0]
     }
     private func folder(_ ref: String) throws -> Folder {
-        let matches = folderStore.filter { $0.id == ref || $0.name == ref || $0.path.joined(separator: " > ") == ref }
+        let matches = folderStore.filter { $0.id == ref || $0.coreDataID == ref || $0.name == ref || $0.path.joined(separator: " > ") == ref }
         guard matches.count == 1 else { throw NotesError(matches.isEmpty ? "folder_not_found" : "ambiguous_folder", "Folder must resolve uniquely.") }
         return matches[0]
     }
@@ -193,7 +193,7 @@ public final class InMemoryNotes: NotesReading, NotesWriting, @unchecked Sendabl
             let ids = Set(folderStore.filter { $0.accountID == f.accountID && $0.path.starts(with: f.path) }.map(\.id))
             let notes = noteStore.filter { ids.contains($0.summary.folderID ?? "") }.map { $0.summary.id.uuid }
             guard !noteStore.contains(where: { ids.contains($0.summary.folderID ?? "") && $0.summary.isLocked }) else { throw NotesError("note_locked", "Folder contains locked notes.") }
-            for id in notes { _ = try deleteNote(id) }
+            for id in notes { _ = try deleteNote("id:" + id) }
             folderStore.removeAll { ids.contains($0.id) }
             return WriteResult(outcome: .verified, folderID: f.id)
         }

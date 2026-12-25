@@ -84,7 +84,7 @@ struct ImportCommand: ParsableCommand {
 
     func run() throws {
         let backend = try write.dryRun ? options.backends() : options.writable()
-        let importLock = write.dryRun ? nil : try Self.acquireWriteLock()
+        let importLock = write.dryRun ? nil : try Self.acquireWriteLock(in: backend.stateRoot)
         defer { if let importLock { _ = close(importLock) } }
         guard backend.fidelity == .full else {
             throw NotesError("full_disk_access_denied", "Grant Notes CLI Full Disk Access to verify an import.")
@@ -131,7 +131,7 @@ struct ImportCommand: ParsableCommand {
         }
         let existing = try backend.reader.notes(NoteQuery(folder: destination.id))
         let byID = Dictionary(existing.map { ($0.id.uuid, $0) }, uniquingKeysWith: { first, _ in first })
-        let history = try WriteJournal.openReadOnlyIfExists()?.list(limit: Int(Int32.max), operation: "importDocument") ?? []
+        let history = try WriteJournal.openReadOnlyIfExists(url: backend.journalURL)?.list(limit: Int(Int32.max), operation: "importDocument") ?? []
         var previous: [String: [(NoteSummary, String)]] = [:]
         var unresolved: [String: String] = [:]
         var completedKeys = Set<String>()
@@ -157,7 +157,7 @@ struct ImportCommand: ParsableCommand {
             items[i].fingerprint = fingerprint
             if let matches = previous[fingerprint] {
                 for (summary, revision) in matches {
-                    if let current = try? backend.reader.note(summary.id.uuid), NoteRevision.importValue(current) == revision {
+                    if let current = try? backend.reader.note(summary.id.reference), NoteRevision.importValue(current) == revision {
                         items[i].existing = summary
                         items[i].overlap = "Exact repeat of an earlier import. It will be skipped."
                         break
@@ -390,7 +390,7 @@ struct ImportCommand: ParsableCommand {
             guard currentFolder?.path == folder.path, currentFolder?.isRecentlyDeleted == false else {
                 throw NotesError("import_plan_changed", "The destination changed during import.")
             }
-            let current = try target.map { try refreshed.note($0.summary.id.uuid) }
+            let current = try target.map { try refreshed.note($0.summary.id.reference) }
             if let current, current.summary.folderID != folder.id {
                 throw NotesError("import_plan_changed", "The target note moved during import.")
             }
@@ -398,11 +398,11 @@ struct ImportCommand: ParsableCommand {
             let plan = DryRunPlan(operation: "importDocument", target: item.title,
                                   arguments: ["folder": folder.id], resultingHTML: nil, engine: "native")
             let arguments = ["folder": folder.id, "fingerprint": item.fingerprint, "title": item.title]
-            let result = try SafetyExecutor.run(options: controls, operation: "importDocument", arguments: arguments,
+            let result = try SafetyExecutor.run(backend, options: controls, operation: "importDocument", arguments: arguments,
                 note: current, allowedPaths: [folder.path], plan: plan,
                 finishArguments: {
                     guard !backend.isFake, let id = noteID,
-                          let note = try? SQLiteNotesStore(refresh: true).note(id) else { return [:] }
+                          let note = try? SQLiteNotesStore(refresh: true).note("id:" + id) else { return [:] }
                     return ["post_revision": ConcurrencyGuard.revision(note), "import_revision": NoteRevision.importValue(note)]
                 }) {
                     if backend.isFake {
@@ -426,8 +426,8 @@ struct ImportCommand: ParsableCommand {
                         expectedAssetHashes: assets, importDestination: expectedDestination, renderDiagrams: false)
                     let value: WriteResult
                     if let current {
-                        value = try NativeNotesWriter().prependMarkdown(current.summary.id.uuid, input: input,
-                                                                        allowShared: controls.allowShared).writeResult
+                        value = try NativeNotesWriter().prependMarkdown(current.summary.id.reference, input: input,
+                            allowShared: controls.allowShared, expected: backend.nativeExpectation(for: current)).writeResult
                     } else {
                         value = try NativeNotesWriter().createNote(title: item.title, input: input, folder: folder.id,
                                                                    allowShared: controls.allowShared).write.writeResult
@@ -451,8 +451,7 @@ struct ImportCommand: ParsableCommand {
         return name.isEmpty ? "Imported Note" : String(name.prefix(500))
     }
 
-    private static func acquireWriteLock() throws -> Int32 {
-        let support = NotesSafetyPaths.applicationSupport
+    private static func acquireWriteLock(in support: URL) throws -> Int32 {
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let fd = open(support.appendingPathComponent("import.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw NotesError("import_lock_failed", "Could not open the import lock.") }

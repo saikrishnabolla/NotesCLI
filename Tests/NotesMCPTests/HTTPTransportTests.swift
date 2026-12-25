@@ -560,6 +560,89 @@ final class HTTPTransportTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(response.hasPrefix("HTTP/1.1 200"), response)
     }
 
+    func testStopClosesIdleConnectionsAndWaitsForSynchronousWriteOnMainQueue() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let server = try makeServer(headerTimeout: 10) { request in
+            guard request["method"] as? String == "tools/call" else {
+                XCTFail("Shutdown cancelled the write")
+                return nil
+            }
+            entered.signal()
+            guard release.wait(timeout: .now() + 5) == .success else {
+                XCTFail("The main queue could not finish the write")
+                return nil
+            }
+            finished.signal()
+            return ["jsonrpc": "2.0", "id": 1, "result": ["written": true]]
+        }
+        let endpoint = try server.start()
+        defer { release.signal(); server.stop() }
+        let idle = try openConnection(port: endpoint.port, request: "")
+        defer { Darwin.close(idle) }
+        let body = modernBody(id: 1, method: "tools/call", name: "test_write")
+        let request = authorizedRequest(body: body, method: "tools/call", name: "test_write")
+        let response = HTTPResponseBox()
+        let received = expectation(description: "client receives the write result")
+        DispatchQueue.global().async {
+            response.value = try? self.exchange(port: endpoint.port, request: request)
+            received.fulfill()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        // Only a stop that services the main queue can release the handler.
+        DispatchQueue.main.async {
+            XCTAssertNil(server.localEndpoint)
+            var item = pollfd(fd: idle, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(Darwin.poll(&item, 1, 1_000), 1)
+            var byte: UInt8 = 0
+            XCTAssertEqual(Darwin.recv(idle, &byte, 1, MSG_DONTWAIT), 0)
+            release.signal()
+        }
+        server.stop()
+
+        XCTAssertEqual(finished.wait(timeout: .now()), .success)
+        wait(for: [received], timeout: 3)
+        XCTAssertTrue(try XCTUnwrap(response.value).contains("\"written\":true"), response.value ?? "")
+    }
+
+    func testStopRejectsRequestsStillPreparingTheirHandlers() throws {
+        let preparing = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let calls = LockedCounter()
+        let server = try makeServer(handlerFactory: {
+            preparing.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            return { _ in calls.increment(); return nil }
+        }) { _ in nil }
+        let endpoint = try server.start()
+        defer { release.signal(); release.signal(); server.stop() }
+        let ping = modernBody(id: 1, method: "ping")
+        let modern = try openConnection(port: endpoint.port, request: authorizedRequest(body: ping, method: "ping"))
+        defer { Darwin.close(modern) }
+        let initialize = #"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+        let legacy = try openConnection(port: endpoint.port, request: legacyRequest(body: initialize, protocolVersion: nil))
+        defer { Darwin.close(legacy) }
+        XCTAssertEqual(preparing.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(preparing.wait(timeout: .now() + 2), .success)
+
+        DispatchQueue.main.async {
+            do {
+                try server.start()
+                XCTFail("Restarted before the previous requests finished")
+            } catch {
+                XCTAssertEqual((error as? POSIXError)?.code, .EBUSY)
+            }
+            release.signal()
+            release.signal()
+        }
+        server.stop()
+
+        XCTAssertEqual(calls.value, 0)
+    }
+
     func testBodyReadTimeoutAndHeaderLimitAreEnforced() throws {
         let timeoutServer = try makeServer(bodyTimeout: 0.15) { _ in
             XCTFail("Incomplete body reached handler")

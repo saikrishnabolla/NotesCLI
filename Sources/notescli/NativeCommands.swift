@@ -117,10 +117,11 @@ enum UnifiedNative {
     }
     static func checklistAutoSort(_ o: GlobalOptions, _ w: WriteOptions, enabled: Bool) throws {
         let backend = try o.writable(); _ = try engine(o, scriptingAvailable: false, fake: backend.isFake)
-        let writer = NativeNotesWriter(), previous = writer.checklistAutoSortEnabled()
+        let writer = NativeNotesWriter(), previous = backend.isFake ? false : writer.checklistAutoSortEnabled()
         let plan = DryRunPlan(operation: "checklistAutoSort", target: "Notes settings", arguments: ["enabled": String(enabled)], resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: w, operation: "checklistAutoSort", arguments: ["enabled": String(enabled), "previous_enabled": String(previous), "engine": "native"], allowedPaths: [], plan: plan) {
+        let result = try SafetyExecutor.run(backend, options: w, operation: "checklistAutoSort", arguments: ["enabled": String(enabled), "previous_enabled": String(previous), "engine": "native"], allowedPaths: [], plan: plan) {
+            if backend.isFake { return FakeParityWrite.setting("checklist sorting") }
             let value = try writer.setChecklistAutoSort(enabled, expectedCurrent: previous); captured = value; return value.writeResult
         }
         guard let result else { return }
@@ -130,12 +131,13 @@ enum UnifiedNative {
         let backend = try o.writable(); _ = try engine(o, scriptingAvailable: false, fake: backend.isFake)
         let folder = try SafetyExecutor.folder(ref, reader: backend.reader)
         guard let folder, !folder.isSmartFolder, !folder.isRecentlyDeleted else { throw NotesError("folder_not_found", "No writable folder matches the reference.") }
+        try backend.requireLiveNotes()
         let writer = NativeNotesWriter(), previous = try writer.folderSort(folder.id)
         let arguments = ["ref": folder.id, "stable_id": folder.id, "by": order.rawValue, "direction": direction.rawValue,
                          "previous_by": previous.order.rawValue, "previous_direction": previous.direction.rawValue, "engine": "native"]
         let plan = DryRunPlan(operation: "folderSort", target: folder.id, arguments: arguments, resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: w, operation: "folderSort", arguments: arguments, allowedPaths: [folder.path], plan: plan) {
+        let result = try SafetyExecutor.run(backend, options: w, operation: "folderSort", arguments: arguments, allowedPaths: [folder.path], plan: plan) {
             let value = try writer.setFolderSort(folder.id, order: order, direction: direction,
                                                   expectedOrder: previous.order, expectedDirection: previous.direction)
             captured = value; return value.writeResult
@@ -147,11 +149,12 @@ enum UnifiedNative {
         let backend = try o.writable(); _ = try engine(o, scriptingAvailable: false, fake: backend.isFake)
         let matches = try backend.reader.accounts().filter { $0.id.caseInsensitiveCompare(ref) == .orderedSame || $0.name == ref }
         guard matches.count == 1, let account = matches.first else { throw NotesError(matches.isEmpty ? "account_not_found" : "ambiguous_account", "Account must resolve uniquely.") }
-        let writer = NativeNotesWriter(), previous = try writer.defaultAccountIdentifier()
+        let writer = NativeNotesWriter(), previous = backend.isFake ? account.id : try writer.defaultAccountIdentifier()
         let arguments = ["account_id": account.id, "previous_account_id": previous, "engine": "native"]
         let plan = DryRunPlan(operation: "setDefaultAccount", target: account.id, arguments: arguments, resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: w, operation: "setDefaultAccount", arguments: arguments, allowedPaths: [], plan: plan) {
+        let result = try SafetyExecutor.run(backend, options: w, operation: "setDefaultAccount", arguments: arguments, allowedPaths: [], plan: plan) {
+            if backend.isFake { return FakeParityWrite.setting("the default account") }
             let value = try writer.setDefaultAccount(account.id, expectedCurrent: previous); captured = value; return value.writeResult
         }
         guard let result else { return }
@@ -193,19 +196,27 @@ enum UnifiedNative {
                                    action: (String) throws -> T) throws {
         let backend = try options.backends()
         _ = try engine(options, scriptingAvailable: false, fake: backend.isFake)
-        let stableRef = try backend.reader.summary(ref).id.uuid
+        try backend.requireLiveNotes()
+        let stableRef = try backend.reader.summary(ref).id.reference
         try Output.json(EngineReadResponse(engine: "native", result: try action(stableRef)))
     }
 
     static func requireNative(_ options: GlobalOptions) throws {
         let backend = try options.backends()
         _ = try engine(options, scriptingAvailable: false, fake: backend.isFake)
+        try backend.requireLiveNotes()
     }
 
     static func noteWrite(options: GlobalOptions, write: WriteOptions, ref: String, operation: String,
-                          arguments: [String: String], native: @escaping (String) throws -> NativeActionResult,
-                          scripting: ((String) throws -> WriteResult)? = nil,
-                          requiresNativeMarkdown: Bool = false) throws {
+                          arguments: [String: String], native: (String) throws -> NativeActionResult) throws {
+        try performNoteWrite(options: options, write: write, ref: ref, operation: operation, arguments: arguments,
+                             native: { reference, _ in try native(reference) })
+    }
+
+    private static func performNoteWrite(options: GlobalOptions, write: WriteOptions, ref: String, operation: String,
+                                         arguments: [String: String], native: (String, NativeWriteExpectation?) throws -> NativeActionResult,
+                                         scripting: ((any NotesWriting, String) throws -> WriteResult)? = nil,
+                                         requiresNativeMarkdown: Bool = false) throws {
         let backend = try options.writable(), note = try backend.reader.note(ref)
         let selected = try engine(options, scriptingAvailable: scripting != nil, fake: backend.isFake,
                                   requiresNativeMarkdown: requiresNativeMarkdown)
@@ -218,14 +229,17 @@ enum UnifiedNative {
             plan.resultingHTML = SafetyExecutor.bodyHTML(title: note.summary.title, markdown: body)
         }
         var captured: NativeActionResult?
-        let result = try SafetyExecutor.run(options: write, operation: operation,
+        let result = try SafetyExecutor.run(backend, options: write, operation: operation,
             arguments: arguments.merging(["ref": note.summary.id.uuid, "engine": selected.rawValue]) { $1 },
-            note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan,
-            capturePrivatePayloads: !backend.isFake) {
-                switch selected {
-                case .native: let value = try native(note.summary.id.uuid); captured = value; return value.result
-                case .scripting: let value = try scripting!(note.summary.id.uuid); captured = NativeActionResult(value); return value
+            note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan) {
+                let reference = note.summary.id.reference
+                if selected == .scripting || backend.isFake {
+                    guard let scripting else { return FakeParityWrite.result(note, storing: "native changes") }
+                    return try scripting(backend.writer(), reference)
                 }
+                let value = try native(reference, scripting == nil ? nil : backend.nativeExpectation(for: note))
+                captured = value
+                return value.result
             }
         guard let result else { return }
         try output(EngineWriteResponse(engine: selected.rawValue, result: result, operationID: captured?.operationID,
@@ -238,21 +252,11 @@ enum UnifiedNative {
         let selected = try engine(options, scriptingAvailable: false, fake: backend.isFake)
         let plan = DryRunPlan(operation: operation, target: arguments["tag"], arguments: arguments, resultingHTML: nil, engine: selected.rawValue)
         var captured: NativeActionResult?
-        let result = try SafetyExecutor.run(options: write, operation: operation,
+        let result = try SafetyExecutor.run(backend, options: write, operation: operation,
             arguments: arguments.merging(["engine": selected.rawValue]) { $1 }, allowedPaths: notes.map(\.summary.folderPath), plan: plan) {
+                try backend.requireLiveNotes()
                 for note in notes {
-                    let payloads = note.attachments.contains(where: { $0.kind == "drawing" })
-                        ? try NativeNotesWriter().snapshotDrawingPayloads(note.summary.id.uuid) : [:]
-                    let scanMarkupPayloads = try SQLiteNotesStore(refresh: true).scanMarkupPayloads(note.summary.id.uuid)
-                    let paperBundlePayloads = note.attachments.contains(where: { $0.typeUTI.lowercased().contains("paper") })
-                        ? try NativeNotesWriter().snapshotPaperBundlePayloads(note.summary.id.uuid) : [:]
-                    let linkPayloads = note.attachments.contains(where: {
-                        $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
-                    }) ? try NativeNotesWriter().snapshotLinkPayloads(note.summary.id.uuid) : [:]
-                    _ = try SnapshotStore().save(note, drawingPayloads: payloads,
-                                                 paperBundlePayloads: paperBundlePayloads,
-                                                 linkPayloads: linkPayloads,
-                                                 scanMarkupPayloads: scanMarkupPayloads)
+                    _ = try SafetyExecutor.saveSnapshot(note, backend: backend, native: true)
                 }
                 let value = try native(); captured = value; return value.result
             }
@@ -301,7 +305,7 @@ enum UnifiedNative {
     static func tagGlobal(_ o: GlobalOptions, _ w: WriteOptions, tag: String, to: String?, expected: Int, delete: Bool) throws {
         let backend = try o.backends(), summaries = try backend.reader.notes(NoteQuery(tag: tag))
         guard summaries.count == expected else { throw NotesError("stale_tag_count", "Expected \(expected) notes with the tag but found \(summaries.count).") }
-        let notes = try summaries.map { try backend.reader.note($0.id.uuid) }
+        let notes = try summaries.map { try backend.reader.note($0.id.reference) }
         try globalWrite(options: o, write: w, operation: delete ? "tagDelete" : "tagRename",
                         arguments: ["tag": tag, "to": to ?? "", "expected_count": String(expected)], notes: notes) {
             let writer = NativeNotesWriter()
@@ -310,12 +314,12 @@ enum UnifiedNative {
     }
     static func linkAdd(_ o: GlobalOptions, _ w: WriteOptions, ref: String, target: String, text: String?,
                         paragraphID: String? = nil, paragraphName: String? = nil, position: Int?) throws {
-        let stableTarget = try o.backends().reader.summary(target).id.uuid
+        let targetID = try o.backends().reader.summary(target).id
         try noteWrite(options: o, write: w, ref: ref, operation: "linkAdd",
-                      arguments: ["target": stableTarget, "text": text ?? "", "paragraph_id": paragraphID ?? "",
+                      arguments: ["target": targetID.uuid, "text": text ?? "", "paragraph_id": paragraphID ?? "",
                                   "paragraph_name": paragraphName ?? "", "position": position.map(String.init) ?? ""]) { stableRef in
             NativeActionResult(try NativeNotesWriter().insertNoteLink(
-                stableRef, target: stableTarget, text: text, paragraphID: paragraphID,
+                stableRef, target: targetID.reference, text: text, paragraphID: paragraphID,
                 paragraphName: paragraphName, position: position, allowShared: w.allowShared
             ))
         }
@@ -344,13 +348,9 @@ enum UnifiedNative {
             noteID: try backend.reader.summary(ref).id.uuid, attachmentID: attachmentID, pageID: pageID,
             pageIDs: [pageID], filter: .photo, orientation: .upright, crop: nil, hasMarkup: false
         ) : try NativeNotesWriter().scanPageState(ref, attachmentID: attachmentID, pageID: pageID)
-        try noteWrite(options: o, write: w, ref: ref, operation: "scanFilter",
+        try noteWrite(options: o, write: w, ref: "id:" + previous.noteID, operation: "scanFilter",
                       arguments: ["attachment_id": attachmentID, "page_id": pageID,
                                   "filter": filter.rawValue, "previous_filter": previous.filter.rawValue]) { stableRef in
-            if backend.isFake {
-                return NativeActionResult(WriteResult(outcome: .unverified, noteID: NoteID(uuid: stableRef),
-                                                      message: "The fake backend does not store scan filters; Apple Notes was not changed."))
-            }
             return NativeActionResult(try NativeNotesWriter().setScanFilter(stableRef, attachmentID: attachmentID,
                                                                              pageID: pageID, filter: filter,
                                                                              expectedCurrent: previous.filter,
@@ -364,14 +364,10 @@ enum UnifiedNative {
             noteID: try backend.reader.summary(ref).id.uuid, attachmentID: attachmentID, pageID: pageID,
             pageIDs: [pageID], filter: .photo, orientation: .upright, crop: nil, hasMarkup: false
         ) : try NativeNotesWriter().scanPageState(ref, attachmentID: attachmentID, pageID: pageID)
-        try noteWrite(options: o, write: w, ref: ref, operation: "scanOrientation",
+        try noteWrite(options: o, write: w, ref: "id:" + previous.noteID, operation: "scanOrientation",
                       arguments: ["attachment_id": attachmentID, "page_id": pageID,
                                   "orientation": orientation.rawValue,
                                   "previous_orientation": previous.orientation.rawValue]) { stableRef in
-            if backend.isFake {
-                return NativeActionResult(WriteResult(outcome: .unverified, noteID: NoteID(uuid: stableRef),
-                                                      message: "The fake backend does not store scan orientation; Apple Notes was not changed."))
-            }
             return NativeActionResult(try NativeNotesWriter().setScanOrientation(stableRef, attachmentID: attachmentID,
                                                                                   pageID: pageID, orientation: orientation,
                                                                                   expectedCurrent: previous.orientation,
@@ -394,15 +390,11 @@ enum UnifiedNative {
         var appliedOrder = previous.pageIDs
         appliedOrder.remove(at: previousIndex)
         appliedOrder.insert(pageID, at: toIndex)
-        try noteWrite(options: o, write: w, ref: ref, operation: "scanMove",
+        try noteWrite(options: o, write: w, ref: "id:" + previous.noteID, operation: "scanMove",
                       arguments: ["attachment_id": attachmentID, "page_id": pageID,
                                   "to_index": String(toIndex), "previous_index": String(previousIndex),
                                   "previous_page_order": previous.pageIDs.joined(separator: ","),
                                   "applied_page_order": appliedOrder.joined(separator: ",")]) { stableRef in
-            if backend.isFake {
-                return NativeActionResult(WriteResult(outcome: .unverified, noteID: NoteID(uuid: stableRef),
-                                                      message: "The fake backend does not store scan page order; Apple Notes was not changed."))
-            }
             return NativeActionResult(try NativeNotesWriter().moveScanPage(stableRef, attachmentID: attachmentID,
                                                                             pageID: pageID, toIndex: toIndex,
                                                                             expectedPageIDs: previous.pageIDs,
@@ -429,21 +421,17 @@ enum UnifiedNative {
             guard !backend.isFake else {
                 throw NotesError("scan_edge_detection_unavailable", "Edge detection requires the native Apple Notes backend.")
             }
-            target = try NativeNotesWriter().detectScanCrop(ref, attachmentID: attachmentID, pageID: pageID)
+            target = try NativeNotesWriter().detectScanCrop("id:" + previous.noteID, attachmentID: attachmentID, pageID: pageID)
         } else if let crop {
             target = crop
         } else {
             throw NotesError("invalid_scan_crop", "Provide detected or explicit scan crop coordinates.")
         }
         try ScanCorrection.validate(target)
-        try noteWrite(options: o, write: w, ref: ref, operation: "scanCrop",
+        try noteWrite(options: o, write: w, ref: "id:" + previous.noteID, operation: "scanCrop",
                       arguments: ["attachment_id": attachmentID, "page_id": pageID,
                                   "crop": encode(target), "previous_crop": encode(previousCrop),
                                   "edge_detection": detectEdges ? "vision" : "explicit"]) { stableRef in
-            if backend.isFake {
-                return NativeActionResult(WriteResult(outcome: .unverified, noteID: NoteID(uuid: stableRef),
-                                                      message: "The fake backend does not store scan crops; Apple Notes was not changed."))
-            }
             return NativeActionResult(try NativeNotesWriter().setScanCrop(
                 stableRef, attachmentID: attachmentID, pageID: pageID, crop: target,
                 expectedCurrent: previousCrop, allowShared: w.allowShared))
@@ -462,15 +450,11 @@ enum UnifiedNative {
             throw NotesError("scan_last_page_refused", "Refusing to delete the only page in a scanned document.")
         }
         let appliedOrder = previous.pageIDs.filter { $0 != pageID }
-        try noteWrite(options: o, write: w, ref: ref, operation: "scanDelete",
+        try noteWrite(options: o, write: w, ref: "id:" + previous.noteID, operation: "scanDelete",
                       arguments: ["attachment_id": attachmentID, "page_id": pageID,
                                   "previous_index": String(previousIndex),
                                   "previous_page_order": previous.pageIDs.joined(separator: ","),
                                   "applied_page_order": appliedOrder.joined(separator: ",")]) { stableRef in
-            if backend.isFake {
-                return NativeActionResult(WriteResult(outcome: .unverified, noteID: NoteID(uuid: stableRef),
-                                                      message: "The fake backend does not store scan pages; Apple Notes was not changed."))
-            }
             return NativeActionResult(try NativeNotesWriter().deleteScanPage(
                 stableRef, attachmentID: attachmentID, pageID: pageID,
                 expectedPageIDs: previous.pageIDs, allowShared: w.allowShared))
@@ -553,15 +537,13 @@ enum UnifiedNative {
 
     static func writeMarkdown(_ o: GlobalOptions, _ w: WriteOptions, ref: String,
                               input: NativeMarkdownInput, backup: Bool) throws {
-        let backend = try o.backends()
-        try noteWrite(options: o, write: w, ref: ref, operation: "writeMarkdown",
-                      arguments: ["body": input.source, "backup": String(backup)], native: { stableRef in
+        try performNoteWrite(options: o, write: w, ref: ref, operation: "writeMarkdown",
+                      arguments: ["body": input.source, "backup": String(backup)], native: { stableRef, expected in
             NativeActionResult(try NativeNotesWriter().writeMarkdown(
-                stableRef, input: input, dryRun: false, backup: backup, allowShared: w.allowShared
+                stableRef, input: input, dryRun: false, backup: backup, allowShared: w.allowShared, expected: expected
             ))
-        }, scripting: { stableRef in
-            try backend.writer().replaceBody(stableRef, markdown: input.source,
-                                             allowAttachmentLoss: w.allowAttachmentLoss)
+        }, scripting: { writer, stableRef in
+            try writer.replaceBody(stableRef, markdown: input.source, allowAttachmentLoss: w.allowAttachmentLoss)
         }, requiresNativeMarkdown: markdownRequiresNative(input.source))
     }
 }
@@ -570,33 +552,28 @@ func markdownRequiresNative(_ source: String) -> Bool {
     NotesMarkdownDocument(parsing: source).requiresNativeWriter
 }
 
-func unifiedNativeFolderMove(options: GlobalOptions, write: WriteOptions, ref: String, parent: String?) throws {
-    let backend = try options.writable()
-    let source = try SafetyExecutor.folder(ref, reader: backend.reader)
-    let destination = try SafetyExecutor.folder(parent, reader: backend.reader)
-    guard let source else { throw NotesError("folder_not_found", "Folder was not found.") }
+extension FolderMovePlan {
+    var preview: DryRunPlan {
+        let arguments = ["ref": source.id, "parent": destination?.id ?? "", "engine": "native", "account_id": source.accountID,
+                         "stable_id": source.id, "stable_parent_id": destination?.id ?? ""]
+        return DryRunPlan(operation: "moveFolder", target: source.id, arguments: arguments, resultingHTML: nil, engine: "native")
+    }
+}
+
+func unifiedNativeFolderMove(options: GlobalOptions, write: WriteOptions, ref: String, parent: String?, account: String? = nil) throws {
+    let backend = try options.writable(live: true)
+    let move = try FolderMovePlan(reader: backend.reader, ref: ref, parent: parent, account: account)
     _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
-    let notes = try backend.reader.notes(NoteQuery()).filter { $0.folderPath.starts(with: source.path) }.map { try backend.reader.note($0.id.uuid) }
-    let targetPath = (destination?.path ?? []) + [source.name]
-    let plan = DryRunPlan(operation: "moveFolder", target: source.id, arguments: ["parent": parent ?? ""], resultingHTML: nil, engine: "native")
     var captured: NativeActionResult?
-    let result = try SafetyExecutor.run(options: write, operation: "moveFolder", arguments: ["ref": source.id, "parent": destination?.id ?? "", "engine": "native", "stable_id": source.id, "stable_parent_id": destination?.id ?? ""],
-        allowedPaths: [source.path, targetPath], plan: plan) {
-            for note in notes {
-                let payloads = note.attachments.contains(where: { $0.kind == "drawing" })
-                    ? try NativeNotesWriter().snapshotDrawingPayloads(note.summary.id.uuid) : [:]
-                let scanMarkupPayloads = try SQLiteNotesStore(refresh: true).scanMarkupPayloads(note.summary.id.uuid)
-                let paperBundlePayloads = note.attachments.contains(where: { $0.typeUTI.lowercased().contains("paper") })
-                    ? try NativeNotesWriter().snapshotPaperBundlePayloads(note.summary.id.uuid) : [:]
-                let linkPayloads = note.attachments.contains(where: {
-                    $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
-                }) ? try NativeNotesWriter().snapshotLinkPayloads(note.summary.id.uuid) : [:]
-                _ = try SnapshotStore().save(note, drawingPayloads: payloads,
-                                             paperBundlePayloads: paperBundlePayloads,
-                                             linkPayloads: linkPayloads,
-                                             scanMarkupPayloads: scanMarkupPayloads)
+    let result = try SafetyExecutor.run(backend, options: write, operation: move.preview.operation, arguments: move.preview.arguments,
+        allowedPaths: move.affectedPaths, plan: move.preview) {
+            try backend.requireLiveNotes()
+            for note in try move.notesForBackup(reader: backend.reader) {
+                _ = try SafetyExecutor.saveSnapshot(note, backend: backend, native: true)
             }
-            let value = NativeActionResult(try NativeNotesWriter().moveFolder(source.id, parent: destination?.id, allowShared: write.allowShared))
+            try move.checkFolders(reader: backend.reader)
+            let value = NativeActionResult(try NativeNotesWriter().moveFolder(move.source.id, parent: move.destination?.id,
+                                                                             expectedAccountID: move.source.accountID, allowShared: write.allowShared))
             captured = value
             return value.result
         }
@@ -609,7 +586,10 @@ struct EngineCommand: ParsableCommand { static let configuration = CommandConfig
 struct EngineDoctor: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "doctor")
     @OptionGroup var options: GlobalOptions
-    func run() throws { try Output.json(NativeNotesWriter().doctor()) }
+    func run() throws {
+        try options.requireDefaultBackend()
+        try Output.json(NativeNotesWriter().doctor())
+    }
 }
 
 struct ChecklistCommand: ParsableCommand {
@@ -621,6 +601,7 @@ struct FolderSortCommand: ParsableCommand {
     @Argument var ref: String; @Option var by: NativeFolderSortOrder?; @Option var direction: NativeFolderSortDirection?
     func run() throws {
         guard let by else {
+            try options.backends().requireLiveNotes()
             let value = try NativeNotesWriter().folderSort(ref)
             if options.json { try Output.json(value) }
             else { Output.table(["FOLDER", "BY", "DIRECTION", "VALUE", "GROUPS BY DATE"], [[value.folderID, value.order.rawValue, value.direction.rawValue, String(value.valueRepresentation), value.groupsByDate ? "yes" : "no"]]) }
@@ -667,8 +648,11 @@ struct ChecklistAutoSort: ParsableCommand {
     @OptionGroup var options: GlobalOptions; @OptionGroup var write: WriteOptions; @Option var enabled: Bool?
     func run() throws {
         if let enabled { try UnifiedNative.checklistAutoSort(options, write, enabled: enabled) }
-        else if options.json { try Output.json(["enabled": NativeNotesWriter().checklistAutoSortEnabled()]) }
-        else { Output.table(["ENABLED"], [[String(NativeNotesWriter().checklistAutoSortEnabled())]]) }
+        else {
+            let value = try options.backends().isFake ? false : NativeNotesWriter().checklistAutoSortEnabled()
+            if options.json { try Output.json(["enabled": value]) }
+            else { Output.table(["ENABLED"], [[String(value)]]) }
+        }
     }
 }
 
@@ -902,7 +886,14 @@ struct WriteMarkdownCommand: ParsableCommand {
 }
 
 // Hidden one-release aliases. The legacy native prefix remains callable but never enables native by itself.
-struct NativeDoctor: ParsableCommand { static let configuration = CommandConfiguration(commandName: "native-doctor", shouldDisplay: false); @OptionGroup var options: GlobalOptions; func run() throws { try Output.json(NativeNotesWriter().doctor()) } }
+struct NativeDoctor: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "native-doctor", shouldDisplay: false)
+    @OptionGroup var options: GlobalOptions
+    func run() throws {
+        try options.requireDefaultBackend()
+        try Output.json(NativeNotesWriter().doctor())
+    }
+}
 enum LegacyChecklistAction: String, ExpressibleByArgument { case list, insert, append, toggle, checkAll = "check-all", uncheckAll = "uncheck-all", deleteCompleted = "delete-completed" }
 struct NativeChecklist: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "native-checklist", shouldDisplay: false)

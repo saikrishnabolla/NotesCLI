@@ -27,7 +27,7 @@ final class CreatedNoteRollbackTests: XCTestCase {
         context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         context.persistentStoreCoordinator = coordinator
         let context = context!
-        writer = NativeNotesWriter(operationID: { "operation-create" }, contextProvider: { context })
+        writer = NativeNotesWriter(operationID: { "operation-create" }, contextProvider: { context }, contractProvider: { .fixture() })
         writer.createdNoteCleanup = cleanup()
     }
 

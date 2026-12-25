@@ -171,7 +171,7 @@ struct HandwritingRecognize: ParsableCommand {
             return
         }
         try UnifiedNative.requireNative(options)
-        let stable = try options.backends().reader.summary(note).id.uuid
+        let stable = try options.backends().reader.summary(note).id.reference
         let value = try writer.recognizeHandwriting(stable, attachmentID: attachment, locale: locale)
         if options.json { try Output.json(value) }
         else if !options.quiet { print(value.text) }

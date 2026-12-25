@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0
+
+- Drag Notes CLI from the disk image to Applications. Open it there to set up access, connect apps, search notes or remove your setup. Homebrew remains available.
+- Try fictional notes before granting access. Search Apple Notes, manage each app’s access and turn the optional editor on or off from one window.
+- Speed up listing recent notes, opening one note, building the search index and exporting a folder.
+- Save searches, filter by calendar dates and see how many notes matched or had unavailable text.
+- Browse notes, share selected passages and review edits and moves in compatible AI apps. Choose Essential, Standard or Advanced tools for each connection.
+- Check the note version before saving a reviewed change. Support file uploads and cancellation of long requests in compatible clients.
+- Preview Markdown export templates in a Mac editor. Keep newer edits and custom file headers during single-file sync recovery.
+- Check both the Markdown file and the note before a push. Keep folder sync within the chosen account when folders have the same name.
+- Add [repeatable speed comparisons](docs/comparison.md) with fictional notes.
+
 ## 1.1.17
 
 - Install Notes CLI.app in `/Applications` and move an existing copy from `~/Applications` during onboarding.

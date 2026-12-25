@@ -30,6 +30,7 @@ public final class MCPServer: @unchecked Sendable {
     public let allowNative: Bool
     public let preferNativeWrites: Bool
     public let exposureProfile: MCPToolExposureProfile
+    public let toolMode: MCPToolMode
     public let readFidelity: String
     public let unavailableReadFields: [String]
     public static let textLimit = 48 * 1024
@@ -46,13 +47,20 @@ public final class MCPServer: @unchecked Sendable {
     private let syncWaiter: MCPSyncWaiter?
     private let writeFolders: String?
     private let stateRoot: URL
+    private let isolatedSample: Bool
+    private let snapshotStore: SnapshotStore
     private let defaultConnection = MCPConnection()
     private let executionGate = MCPExecutionGate()
+    private let tasks = MCPTasks()
+    private let uploads: MCPUploads
+    private let searchIndex: LocalNotesIndex
+    private let indexProgressURL: URL
     var scanPageCorrector: (FrozenAttachmentInput) throws -> FrozenAttachmentInput = ScanCorrection.correctedPage
 
     private static let cameraTools: Set<String> = ["camera_devices", "camera_photo", "camera_scan"]
+    private static let bodyEdits: Set<String> = ["append_to_note", "prepend_to_note", "update_note", "write_markdown", "insert_under_heading", "replace_section", "replace_text"]
     private static let remoteLocalResourceTools: Set<String> = cameraTools.union([
-        "doctor", "attachment_markup_export", "attachment_markup_render", "attachment_markup_set",
+        "doctor", "attach_pasteboard", "attachment_markup_export", "attachment_markup_render", "attachment_markup_set",
     ])
 
     public init(reader: any NotesReading, writer: (any NotesWriting)? = nil, readOnly: Bool = false,
@@ -61,6 +69,9 @@ public final class MCPServer: @unchecked Sendable {
                 preferNativeWrites: Bool? = nil,
                 writeFolders: String? = nil, stateRoot: URL? = nil,
                 exposureProfile: MCPToolExposureProfile = .local,
+                toolMode: MCPToolMode = .advanced,
+                searchIndexURL: URL? = nil, indexProgressURL: URL? = nil,
+                uploads: MCPUploads = MCPUploads(),
                 readFidelity: String = "full", unavailableReadFields: [String] = []) {
         self.reader = reader
         self.writer = writer
@@ -68,6 +79,8 @@ public final class MCPServer: @unchecked Sendable {
         self.allowNative = allowNative
         self.preferNativeWrites = preferNativeWrites ?? allowNative
         self.exposureProfile = exposureProfile
+        self.toolMode = toolMode
+        self.uploads = uploads
         self.readFidelity = readFidelity
         self.unavailableReadFields = unavailableReadFields
         self.nativeHandler = nativeHandler
@@ -75,6 +88,12 @@ public final class MCPServer: @unchecked Sendable {
         self.syncWaiter = syncWaiter
         self.writeFolders = writeFolders
         self.stateRoot = stateRoot ?? FileManager.default.temporaryDirectory.appendingPathComponent("notescli-mcp-" + UUID().uuidString)
+        // An explicit sample library must never probe Apple Notes, even with a test native handler.
+        self.isolatedSample = stateRoot != nil && reader is InMemoryNotes
+        self.snapshotStore = SnapshotStore(rootURL: self.stateRoot.appendingPathComponent("snapshots"),
+                                           attachmentRoots: self.isolatedSample ? [] : nil)
+        self.searchIndex = LocalNotesIndex(url: searchIndexURL ?? self.stateRoot.appendingPathComponent("index.sqlite"))
+        self.indexProgressURL = indexProgressURL ?? self.stateRoot.appendingPathComponent("index-progress.json")
     }
 
     private struct Tool {
@@ -142,7 +161,7 @@ public final class MCPServer: @unchecked Sendable {
             t("list_folders", "List folders.", [], ["account": string]),
             t("list_notes", "List notes with filters and stable cursor paging.", [], filters.merging(cursorPage) { old, _ in old }),
             t("search_notes", "Search note titles and bodies with stable cursor paging.", ["query"], ["query": string, "folder": string, "has": string].merging(cursorPage) { old, _ in old }),
-            t("query_notes", "Search the local index with boolean, field, date, kind, and stable cursor expressions.", ["query"], ["query": string, "folder": string, "rebuild": bool].merging(cursorPage) { old, _ in old }),
+            t("query_notes", "Search the index. Combine words:>250, checklist:open, modified:yesterday, tag:, folder:, has:, pinned and locked using AND, OR and NOT.", ["query"], ["query": string, "folder": string, "rebuild": bool, "group_by": ["type": "string", "enum": SearchGrouping.allCases.map(\.rawValue)]].merging(cursorPage) { old, _ in old }),
             t("get_note", "Read one note in Markdown, text, HTML, JSON, or outline form.", ["ref"], ["ref": string, "format": ["type": "string", "enum": ["markdown", "text", "html", "json", "outline"]], "attachments": bool].merging(page) { old, _ in old }),
             t("history", "List the exact pre-write snapshots retained for a note.", ["ref"], ["ref": string]),
             t("diff", "Compare a retained snapshot with the current note using a line diff.", ["ref"], ["ref": string, "snapshot": string]),
@@ -177,7 +196,7 @@ public final class MCPServer: @unchecked Sendable {
             t("file_pull", "Pull one note into a Markdown file with a three-way merge base.", ["ref", "path"],
               ["ref": string, "path": string, "dry_run": bool], write: true),
             t("file_push", "Push one Markdown file identified by notes-id with three-way merge safety.", ["path"],
-              ["path": string, "dry_run": bool], write: true, destructive: true),
+              ["path": string, "dry_run": bool, "expect_file_sha256": string], write: true, destructive: true),
             t("file_diff", "Compare one Markdown file with its note and stored merge base.", ["path"], ["path": string]),
             // MARK: w3-export end
             t("sync_notes", "Run one two-way Markdown folder sync pass.", ["directory", "folder"], ["directory": string, "folder": string, "propagate_deletes": bool], write: true, destructive: true),
@@ -186,20 +205,22 @@ public final class MCPServer: @unchecked Sendable {
               ["title"], ["title": string, "body": string, "file": string, "folder": string,
                             "tags": strings, "attachments": strings, "replace": bool],
               write: true, native: true, destructive: true),
-            t("append_to_note", "Append Markdown to a note.", ["ref", "body"], ["ref": string, "body": string], write: true),
+            t("append_to_note", "Append Markdown. Set preserve_line_breaks to keep single line breaks.", ["ref", "body"], ["ref": string, "body": string, "preserve_line_breaks": bool], write: true),
             t("prepend_to_note", "Prepend Markdown while preserving supported rich content.", ["ref", "body"], ["ref": string, "body": string], write: true, destructive: true),
-            t("update_note", "Replace a note body.", ["ref", "body"], ["ref": string, "body": string], write: true, destructive: true),
+            t("update_note", "Replace a note body. Set preserve_line_breaks to keep single line breaks.", ["ref", "body"], ["ref": string, "body": string, "preserve_line_breaks": bool], write: true, destructive: true),
             t("insert_under_heading", "Insert Markdown below a heading.", ["ref", "heading", "body"], ["ref": string, "heading": string, "body": string], write: true, destructive: true),
             t("replace_section", "Replace a heading section.", ["ref", "heading", "body"], ["ref": string, "heading": string, "body": string], write: true, destructive: true),
             t("replace_text", "Replace exact text in a note.", ["ref", "find", "replacement"], ["ref": string, "find": string, "replacement": string], write: true, destructive: true),
             t("rename_note", "Rename a note.", ["ref", "title"], ["ref": string, "title": string], write: true),
-            t("move_note", "Move a note to a folder.", ["ref", "folder"], ["ref": string, "folder": string], write: true),
+            t("move_note", "Move a note to a folder. When confirming a preview, reuse its folder and expect_destination.", ["ref", "folder"],
+              ["ref": string, "folder": string, "expect_destination": ["type": "object", "additionalProperties": false,
+               "required": ["id", "accountID", "path"], "properties": ["id": string, "accountID": string, "path": strings]]], write: true),
             t("delete_note", "Move a note to Recently Deleted.", ["ref"], ["ref": string], write: true, destructive: true),
             t("batch_move_notes", "Move several notes.", ["refs", "folder"], ["refs": strings, "folder": string], write: true),
             t("batch_delete_notes", "Move several notes to Recently Deleted.", ["refs"], ["refs": strings], write: true, destructive: true),
             t("create_folder", "Create a folder.", ["name"], ["name": string, "parent": string, "account": string], write: true),
             t("rename_folder", "Rename a folder.", ["ref", "name"], ["ref": string, "name": string], write: true),
-            t("move_folder", "Move a folder below another folder.", ["ref"], ["ref": string, "parent": string, "account": string], write: true, native: true),
+            t("move_folder", "Move a folder within one account. Omit parent to move it to the account root.", ["ref"], ["ref": string, "parent": string, "account": string], write: true, native: true),
             t("delete_folder", "Delete an empty folder.", ["ref"], ["ref": string], write: true, destructive: true),
             t("write_markdown", "Replace a note with Markdown.", ["ref", "body"], ["ref": string, "body": string], write: true, destructive: true)
         ]
@@ -382,6 +403,9 @@ public final class MCPServer: @unchecked Sendable {
                   ["ref": string, "attachment_id": string, "format": ["type": "string", "enum": ["svg", "png"]]], native: true),
                 // MARK: w9-paper end
                 t("attach_file", "Insert a file or positioned image.", ["ref", "path"], ["ref": string, "path": string, "position": integer, "view": string], write: true, native: true),
+                t("attach_upload", "Attach a file sent by the client. Never pass a path on this Mac.", ["ref", "file"],
+                  ["ref": string, "file": MCPUploads.fileSchema, "position": integer,
+                   "view": ["type": "string", "enum": ["small", "large"]]], write: true, native: true),
                 // MARK: w9-diagram begin
                 t("diagram_add", "Render SVG or HTML as an image, or convert SVG to an editable drawing.", ["ref", "file"],
                   ["ref": string, "file": string, "as": ["type": "string", "enum": ["image", "drawing"]],
@@ -455,7 +479,7 @@ public final class MCPServer: @unchecked Sendable {
             t("table_get", "Read decoded native tables.", ["ref"], ["ref": string, "attachment_id": string, "format": ["type": "string", "enum": ["markdown", "json", "csv"]]])
         ]
         // MARK: w3-read end
-        var exposed = values.filter { (!readOnly || !$0.write) && (!$0.native || allowNative) }
+        var exposed = values.filter { toolMode.includes($0.name) && (!readOnly || !$0.write) && (!$0.native || allowNative) }
         if readOnly { exposed.removeAll { Self.cameraTools.contains($0.name) } }
         guard exposureProfile == .remote else { return exposed }
         let pathTools: Set<String> = [
@@ -477,6 +501,24 @@ public final class MCPServer: @unchecked Sendable {
                         destructive: tool.destructive, required: tool.required, properties: properties)
         }
         return exposed
+    }
+
+    private func availableTools(_ context: MCPRequestContext, inlineFile: Bool = false) -> [Tool] {
+        var available = tools
+        // Modern clients can send inline bytes without negotiating PUT support.
+        if nativeHandler == nil || context.era != .modern || (!inlineFile && context.settings(for: MCPProtocol.filesExtension) == nil) {
+            available.removeAll { $0.name == "attach_upload" }
+        }
+        if context.apps {
+            available.append(Tool(name: "workspace_overview", description: "Browse folders, tags, recent activity and saved searches.",
+                                  write: false, native: false, destructive: false, required: [], properties: ["offset": ["type": "integer", "minimum": 0]]))
+            if !readOnly {
+                available.append(Tool(name: "save_search", description: "Save a named indexed search, or remove it with remove=true.",
+                                      write: true, native: false, destructive: true, required: ["name"],
+                                      properties: ["name": ["type": "string"], "query": ["type": "string"], "remove": ["type": "boolean"], "dry_run": ["type": "boolean"]]))
+            }
+        }
+        return available
     }
 
     public func makeConnection() -> MCPConnection { MCPConnection() }
@@ -560,15 +602,35 @@ public final class MCPServer: @unchecked Sendable {
             case "server/discover":
                 result = cacheable([
                     "supportedVersions": MCPProtocol.supportedVersions,
-                    "capabilities": serverCapabilities(),
-                    "instructions": "Read and write Apple Notes through typed tools.",
+                    "capabilities": serverCapabilities(modern: true),
+                    "instructions": "Use get_write_policy before editing. Preview changes with dry_run, show them to the user, then use expect_revision when applying approved edits.",
                 ], context: context, scope: "public")
             case "ping": result = [:]
             case "tools/list":
-                result = cacheable(["tools": tools.map { toolDescriptor($0, context: context) }],
+                result = cacheable(["tools": availableTools(context).map { toolDescriptor($0, context: context) }],
                                    context: context, scope: "public")
             case "tools/call":
-                result = try executeTool(params: params, context: context)
+                // Upload negotiation must return input_required directly to the client.
+                if context.settings(for: MCPProtocol.tasksExtension) != nil, let name = params["name"] as? String, name != "attach_upload" {
+                    result = try tasks.perform(name: name, token: cancellation) { [self] in
+                        do { return try decorate(executeTool(params: params, context: context), context: context) }
+                        catch is MCPRequestCancelled { throw MCPRequestCancelled() }
+                        catch { throw Self.rpcError(error) }
+                    }
+                } else { result = try executeTool(params: params, context: context) }
+            case "tasks/get", "tasks/update", "tasks/cancel":
+                guard context.settings(for: MCPProtocol.tasksExtension) != nil else {
+                    throw MCPRPCError(code: -32021, message: "The client must declare the tasks extension.",
+                                      data: ["requiredCapabilities": ["extensions": [MCPProtocol.tasksExtension: [String: Any]()]]])
+                }
+                result = try tasks.handle(method, id: params["taskId"] as? String, inputResponses: params["inputResponses"] as? [String: Any])
+            case "skills/list", "skills/get":
+                guard context.era == .modern else { return error(id: id, code: -32601, message: "Method not found") }
+                if method == "skills/list" { result = cacheable(["skills": [NotesSkill.descriptor]], context: context, scope: "public") }
+                else {
+                    guard params["uri"] as? String == NotesSkill.uri else { return error(id: id, code: -32602, message: "Unknown skill.") }
+                    result = ["skill": NotesSkill.descriptor]
+                }
             case "resources/list":
                 var resources: [[String: Any]] = [["uri": "notes://folders", "name": "Apple Notes folders", "mimeType": "application/json"]]
                 if context.apps { resources.append(NotesMCPWidget.descriptor) }
@@ -604,12 +666,16 @@ public final class MCPServer: @unchecked Sendable {
             return ["jsonrpc": "2.0", "id": id, "result": decorate(result, context: context)]
         } catch is MCPRequestCancelled {
             return nil
-        } catch let value as MCPRPCError {
-            return error(id: id, code: value.code, message: value.message, data: value.data)
         } catch {
-            let value = error as? NotesError ?? NotesError("internal_error", String(describing: error))
-            return self.error(id: id, code: -32603, message: value.message, data: (try? NotePresentation.object(value)) as? [String: Any])
+            let value = Self.rpcError(error)
+            return self.error(id: id, code: value.code, message: value.message, data: value.data)
         }
+    }
+
+    private static func rpcError(_ error: Error) -> MCPRPCError {
+        if let error = error as? MCPRPCError { return error }
+        let value = error as? NotesError ?? NotesError("internal_error", String(describing: error))
+        return MCPRPCError(code: -32603, message: value.message, data: (try? NotePresentation.object(value)) as? [String: Any])
     }
 
     private func requestContext(method: String, params: [String: Any], connection: MCPConnection,
@@ -655,12 +721,20 @@ public final class MCPServer: @unchecked Sendable {
 
     private func serverInfo() -> [String: Any] { ["name": "notescli", "version": notesCLIVersion] }
 
-    private func serverCapabilities() -> [String: Any] {
-        [
+    private func serverCapabilities(modern: Bool = false) -> [String: Any] {
+        var extensions: [String: Any] = [MCPProtocol.appsExtension: ["mimeTypes": [MCPProtocol.appsMIMEType]]]
+        if modern {
+            extensions[MCPProtocol.skillsExtension] = [String: Any]()
+            extensions[MCPProtocol.tasksExtension] = [String: Any]()
+            if !readOnly, allowNative, nativeHandler != nil, toolMode.includes("attach_upload") {
+                extensions[MCPProtocol.filesExtension] = uploads.capabilities
+            }
+        }
+        return [
             "tools": ["listChanged": false],
             "resources": ["subscribe": false, "listChanged": false],
             "prompts": ["listChanged": false],
-            "extensions": [MCPProtocol.appsExtension: ["mimeTypes": [MCPProtocol.appsMIMEType]]],
+            "extensions": extensions,
         ]
     }
 
@@ -674,7 +748,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func decorate(_ result: [String: Any], context: MCPRequestContext) -> [String: Any] {
         var value = result
-        if context.era == .modern { value["resultType"] = "complete" }
+        if context.era == .modern && value["resultType"] == nil { value["resultType"] = "complete" }
         var meta = value["_meta"] as? [String: Any] ?? [:]
         meta[MCPProtocol.serverInfoKey] = serverInfo()
         meta["net.notescli/readFidelity"] = ["fidelity": readFidelity,
@@ -690,7 +764,10 @@ public final class MCPServer: @unchecked Sendable {
             "inputSchema": tool.schema,
             "annotations": ["readOnlyHint": !tool.write, "destructiveHint": tool.destructive],
         ]
-        let meta = widgetMetadata(context: context, includeResultHint: false)
+        var meta = widgetMetadata(context: context, includeResultHint: false)
+        if ["workspace_overview", "save_search"].contains(tool.name) {
+            meta["ui"] = ["resourceUri": MCPProtocol.widgetURI, "visibility": ["app"]]
+        }
         if !meta.isEmpty { descriptor["_meta"] = meta }
         return descriptor
     }
@@ -717,12 +794,17 @@ public final class MCPServer: @unchecked Sendable {
         if exposureProfile == .remote, Self.remoteLocalResourceTools.contains(name) {
             let error = NotesError(
                 "remote_local_resource_denied",
-                "Remote MCP cannot access local cameras, diagnostics, or file-backed markup tools."
+                "Remote MCP cannot access the clipboard, cameras, diagnostics or file-backed markup tools."
             )
             return try content(["error": NotePresentation.object(error)], isError: true)
         }
-        guard let tool = tools.first(where: { $0.name == name }) else {
+        let file = (params["arguments"] as? [String: Any])?["file"] as? [String: Any]
+        let inlineFile = name == "attach_upload" && file?["data"] is String && params["requestState"] == nil
+        guard let tool = availableTools(context, inlineFile: inlineFile).first(where: { $0.name == name }) else {
             throw MCPRPCError(code: -32602, message: "Unknown or unavailable tool", data: nil)
+        }
+        if params["requestState"] != nil && name != "attach_upload" {
+            throw MCPRPCError(code: -32602, message: "This tool does not accept a file upload retry.", data: nil)
         }
         guard params["arguments"] == nil || params["arguments"] is [String: Any] else {
             throw MCPRPCError(code: -32602, message: "arguments must be an object", data: nil)
@@ -739,9 +821,22 @@ public final class MCPServer: @unchecked Sendable {
         guard executionGate.acquire(access, cancellation: context.cancellation) else { throw MCPRequestCancelled() }
         defer { executionGate.release(access) }
         if context.cancellation.isCancelled { throw MCPRequestCancelled() }
+        if tool.write, !context.cancellation.startWrite() { throw MCPRequestCancelled() }
         var result: [String: Any]
         do {
-            result = try call(tool, arguments)
+            if name == "attach_upload" {
+                result = try attachUpload(tool, params: params, arguments: arguments, context: context)
+            } else if arguments["preserve_line_breaks"] as? Bool == true {
+                result = try NotesMarkdownDocument.preservingLineBreaks {
+                    try call(tool, arguments, context: context)
+                }
+            } else {
+                result = try call(tool, arguments, context: context)
+            }
+        } catch let error as MCPRPCError {
+            throw error
+        } catch is MCPRequestCancelled {
+            throw MCPRequestCancelled()
         } catch {
             let value = error as? NotesError ?? NotesError("internal_error", String(describing: error))
             result = try content(["error": NotePresentation.object(value)], isError: true)
@@ -788,6 +883,7 @@ public final class MCPServer: @unchecked Sendable {
                 }
             // MARK: w9-paper end
             case "array": if !(value is [Any]) { return "\(key) must be an array" }
+            case "object": if !(value is [String: Any]) { return "\(key) must be an object" }
             default: break
             }
             if let values = spec["enum"] as? [String], !values.contains(value as? String ?? "") {
@@ -914,6 +1010,24 @@ public final class MCPServer: @unchecked Sendable {
         return ["content": [["type": "text", "text": text]], "structuredContent": bounded, "isError": isError]
     }
 
+    /// Keep the write outcome, journal ID and conflict counts even when the action list is too long.
+    private func syncContent(_ report: SyncReport, key: String, response: [String: Any], isError: Bool = false) throws -> [String: Any] {
+        var response = response, page = report
+        // Even an action with an empty message needs more than 24 JSON bytes.
+        page.actions = Array(report.actions.prefix(Self.textLimit / 24))
+        while true {
+            if page.actions.count < report.actions.count {
+                response["truncated"] = true
+                response["total_actions"] = report.actions.count
+            }
+            response[key] = try NotePresentation.object(page)
+            if try page.actions.isEmpty || JSONSerialization.data(withJSONObject: response).count <= Self.textLimit {
+                return try content(response, isError: isError)
+            }
+            page.actions.removeLast((page.actions.count + 1) / 2)
+        }
+    }
+
     private func page<T>(_ values: [T], offset: Int, limit: Int, encode: ([T]) throws -> Any) throws -> [String: Any] {
         let maximum = min(limit, 1000)
         var valuesPage = Array(values.dropFirst(offset).prefix(maximum))
@@ -936,68 +1050,23 @@ public final class MCPServer: @unchecked Sendable {
         return values
     }
 
-    private func noteCursor(_ note: NoteSummary, sort: NoteSort) -> StableCursorPayload {
-        switch sort {
-        case .modified: return StableCursorPayload(sort: sort.rawValue, key: String(note.modified?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude), id: note.id.uuid)
-        case .created: return StableCursorPayload(sort: sort.rawValue, key: String(note.created?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude), id: note.id.uuid)
-        case .opened: return StableCursorPayload(sort: sort.rawValue, key: String(note.lastOpened?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude), secondary: String(note.modified?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude), id: note.id.uuid)
-        case .title: return StableCursorPayload(sort: sort.rawValue, key: note.title, id: note.id.uuid)
-        case .display: return StableCursorPayload(sort: sort.rawValue, key: String(note.displayOrder ?? Double.greatestFiniteMagnitude), id: note.id.uuid)
-        }
-    }
-
-    private func follows(_ candidate: StableCursorPayload, _ cursor: StableCursorPayload) -> Bool {
-        switch NoteSort(rawValue: cursor.sort) ?? .modified {
-        case .modified, .created:
-            let left = Double(candidate.key) ?? 0, right = Double(cursor.key) ?? 0
-            return left < right || (left == right && candidate.id < cursor.id)
-        case .opened:
-            let left = Double(candidate.key) ?? 0, right = Double(cursor.key) ?? 0
-            let left2 = Double(candidate.secondary ?? "") ?? 0, right2 = Double(cursor.secondary ?? "") ?? 0
-            return left < right || (left == right && (left2 < right2 || (left2 == right2 && candidate.id < cursor.id)))
-        case .title:
-            let order = NoteTitleOrder.compare(candidate.key, cursor.key)
-            return order == .orderedDescending || (order == .orderedSame && candidate.id > cursor.id)
-        case .display:
-            let left = Double(candidate.key) ?? 0, right = Double(cursor.key) ?? 0
-            return left > right || (left == right && candidate.id > cursor.id)
-        }
-    }
-
-    private func stableNotePage(_ notes: [NoteSummary], sort: NoteSort, cursor: String?, limit: Int) throws -> [String: Any] {
-        var values = notes
-        if let cursor {
-            let decoded = try StableCursor.decode(cursor)
-            guard decoded.sort == sort.rawValue else { throw NotesError("invalid_cursor", "The cursor uses a different sort order.") }
-            values = values.filter { follows(noteCursor($0, sort: sort), decoded) }
-        }
-        var selected = Array(values.prefix(min(limit, 1000)))
+    private func stableNotePage(_ page: NotePage, sort: NoteSort, limit: Int) throws -> [String: Any] {
+        var selected = page.notes
         while selected.count > 1,
               try JSONSerialization.data(withJSONObject: ["items": NotePresentation.object(selected)]).count >= Self.textLimit / 2 { selected.removeLast() }
-        var result: [String: Any] = ["items": try NotePresentation.object(selected), "limit": min(limit, 1000), "truncated": selected.count < values.count]
-        if selected.count < values.count, let last = selected.last { result["next_cursor"] = try StableCursor.encode(noteCursor(last, sort: sort)) }
+        let more = page.nextCursor != nil || selected.count < page.notes.count
+        var result: [String: Any] = ["items": try NotePresentation.object(selected), "limit": min(limit, 1000), "truncated": more]
+        if more, let last = selected.last { result["next_cursor"] = try StableCursor.encode(ReadCursorPaging.payload(last, sort: sort)) }
         return result
     }
 
-    private func stableHitPage(_ hits: [NotesSearchHit], cursor: String?, limit: Int) throws -> [String: Any] {
-        func payload(_ hit: NotesSearchHit) -> StableCursorPayload {
-            StableCursorPayload(sort: "search", key: String(hit.score), secondary: String(hit.modified?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude), id: hit.noteID)
-        }
-        var values = hits
-        if let cursor {
-            let decoded = try StableCursor.decode(cursor)
-            guard decoded.sort == "search" else { throw NotesError("invalid_cursor", "The cursor is not a search cursor.") }
-            values = values.filter { hit in
-                let value = payload(hit), score = Double(value.key) ?? 0, cursorScore = Double(decoded.key) ?? 0
-                let modified = Double(value.secondary ?? "") ?? 0, cursorModified = Double(decoded.secondary ?? "") ?? 0
-                return score < cursorScore || (score == cursorScore && (modified < cursorModified || (modified == cursorModified && value.id < decoded.id)))
-            }
-        }
-        var selected = Array(values.prefix(min(limit, 1000)))
+    private func stableHitPage(_ page: SearchHitPage, limit: Int) throws -> [String: Any] {
+        var selected = page.hits
         while selected.count > 1,
               try JSONSerialization.data(withJSONObject: ["items": NotePresentation.object(selected)]).count >= Self.textLimit / 2 { selected.removeLast() }
-        var result: [String: Any] = ["items": try NotePresentation.object(selected), "limit": min(limit, 1000), "truncated": selected.count < values.count]
-        if selected.count < values.count, let last = selected.last { result["next_cursor"] = try StableCursor.encode(payload(last)) }
+        let more = page.nextCursor != nil || selected.count < page.hits.count
+        var result: [String: Any] = ["items": try NotePresentation.object(selected), "limit": min(limit, 1000), "truncated": more]
+        if more, let last = selected.last { result["next_cursor"] = try last.cursor() }
         return result
     }
 
@@ -1115,25 +1184,78 @@ public final class MCPServer: @unchecked Sendable {
         return nil
     }
 
-    private func textPage(_ text: String, offset: Int, limit: Int) -> (String, Int?) {
-        let characters = Array(text)
-        guard offset < characters.count else { return ("", nil) }
-        var output = "", index = offset
-        let maximum = min(limit, 32_000)
-        while index < characters.count && output.utf8.count + String(characters[index]).utf8.count <= maximum {
-            output.append(characters[index]); index += 1
+    private func textPage(_ text: String, offset: Int, limit: Int) throws -> (String, Int?) {
+        guard let start = text.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex),
+              start < text.endIndex else { return ("", nil) }
+        var end = start, position = offset, remaining = min(limit, 32_000)
+        while end < text.endIndex {
+            let next = text.index(after: end), bytes = text[end..<next].utf8.count
+            guard bytes <= remaining else { break }
+            remaining -= bytes; position += 1; end = next
         }
-        return (output, index < characters.count ? index : nil)
+        guard end > start else {
+            throw NotesError("page_too_small", "The next character exceeds the page size. Increase limit or use a local export.")
+        }
+        return (String(text[start..<end]), end < text.endIndex ? position : nil)
     }
 
-    private func call(_ tool: Tool, _ a: [String: Any]) throws -> [String: Any] {
+    private func workspaceOverview(offset: Int, context: MCPRequestContext) throws -> [String: Any] {
+        // Keep all counts and navigation data on the same version of the library.
+        let snapshot = try (reader as? any IndexSnapshotSource)?.indexSnapshot()
+        let source = (snapshot as (any NotesReading)?) ?? reader
+        let notes = try source.notes(NoteQuery())
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let today = calendar.startOfDay(for: Date())
+        let start = calendar.date(byAdding: .day, value: -365, to: today) ?? today
+        var activity: [String: Int] = [:]
+        if offset == 0 {
+            for note in notes {
+                if context.cancellation.isCancelled { throw MCPRequestCancelled() }
+                guard let date = note.modified, date >= start else { continue }
+                let parts = calendar.dateComponents([.year, .month, .day], from: date)
+                if let y = parts.year, let m = parts.month, let d = parts.day {
+                    activity[String(format: "%04d-%02d-%02d", y, m, d), default: 0] += 1
+                }
+            }
+        }
+        let accounts = try source.accounts(), folders = try source.folders(account: nil)
+        let tags = try (unavailableReadFields.contains("tags") ? [:] : source.tags()).sorted { $0.key < $1.key }
+        let saved = try SavedSearches(directory: stateRoot).list().sorted { $0.key < $1.key }
+        let total = accounts.count + folders.count + tags.count + saved.count
+        // Plain-text Automation reads cannot prove that a replacement preserves
+        // attachments, formatting or sharing. Keep this workspace view-only.
+        let viewOnly = readOnly || readFidelity == "limited"
+        let visible = availableTools(context).filter { !viewOnly || !$0.write }
+        var result: [String: Any] = ["activity": activity, "total": notes.count, "read_only": viewOnly,
+                                     "mode": toolMode.rawValue, "tools": visible.map(\.name), "fidelity": readFidelity]
+        // Split large folder trees and saved queries before the transport's 48 KB limit.
+        var count = min(200, max(0, total - offset))
+        while true {
+            var skip = offset, remaining = count
+            func slice<T>(_ items: [T]) -> ArraySlice<T> {
+                let chunk = items.dropFirst(skip).prefix(remaining)
+                skip = max(0, skip - items.count); remaining -= chunk.count
+                return chunk
+            }
+            result["accounts"] = try NotePresentation.object(Array(slice(accounts)))
+            result["folders"] = try NotePresentation.object(Array(slice(folders)))
+            result["tags"] = Dictionary(uniqueKeysWithValues: slice(tags).map { ($0.key, $0.value) })
+            result["saved"] = Dictionary(uniqueKeysWithValues: slice(saved).map { ($0.key, $0.value) })
+            if offset + count < total { result["next_offset"] = offset + count }
+            if try count <= 1 || JSONSerialization.data(withJSONObject: result).count < Self.textLimit { break }
+            count /= 2
+        }
+        return try content(result)
+    }
+
+    private func call(_ tool: Tool, _ a: [String: Any], context: MCPRequestContext) throws -> [String: Any] {
         func s(_ key: String) -> String? { a[key] as? String }
         func b(_ key: String) -> Bool { a[key] as? Bool ?? false }
         func i(_ key: String, _ fallback: Int = 0) -> Int { (a[key] as? NSNumber)?.intValue ?? fallback }
         let offset = i("offset"), limit = max(1, i("limit", 100))
         // MARK: w3-write begin
-        let nativeBodyTools = Set(["append_to_note", "prepend_to_note", "update_note", "write_markdown", "insert_under_heading", "replace_section", "replace_text"])
-        let nativeRoutableTools = nativeBodyTools.union(["create_note"])
+        let nativeRoutableTools = Self.bodyEdits.union(["create_note"])
         let markdownBodyTools = nativeRoutableTools.subtracting(["replace_text"])
         let nativeSelected = s("engine") == "native"
             || (s("engine") == nil && allowNative && preferNativeWrites && nativeRoutableTools.contains(tool.name))
@@ -1191,10 +1313,23 @@ public final class MCPServer: @unchecked Sendable {
         }
         // MARK: w3-write end
         if tool.native { return try callNative(tool, a) }
+        if isolatedSample, tool.name == "doctor" || tool.name == "get_capabilities" {
+            throw NotesError("native_unavailable", "Apple Notes diagnostics are unavailable with the sample library.")
+        }
         if tool.write && b("dry_run") && ["save_attachment", "export_notes"].contains(tool.name) {
             return try content(["dry_run": true, "tool": tool.name, "engine": "filesystem", "arguments": a, "message": "No changes made."])
         }
         switch tool.name {
+        case "workspace_overview":
+            return try workspaceOverview(offset: offset, context: context)
+        case "save_search":
+            let searches = SavedSearches(directory: stateRoot)
+            guard let name = s("name"), b("remove") != (s("query") != nil) else {
+                throw NotesError("invalid_search", "Pass a query or remove=true.")
+            }
+            if let query = s("query") { try LocalNotesIndex.validateQuery(query) }
+            if !b("dry_run") { try searches.set(name, query: s("query")) }
+            return try content(["saved": searches.list(), "dry_run": b("dry_run")])
         case "list_accounts": return try content(["accounts": NotePresentation.object(reader.accounts()), "default_location": try reader.defaultLocation().map(NotePresentation.object) ?? NSNull()])
         case "list_folders": return try content(["folders": NotePresentation.object(reader.folders(account: s("account")))])
         case "list_tags": return try content(["tags": reader.tags()])
@@ -1202,26 +1337,28 @@ public final class MCPServer: @unchecked Sendable {
             let effectiveWriteFolders: Any
             if let configured = writeFolders ?? ProcessInfo.processInfo.environment["NOTESCLI_WRITE_FOLDERS"] { effectiveWriteFolders = configured }
             else { effectiveWriteFolders = NSNull() }
-            return try content(["read_only": readOnly, "allow_native": allowNative, "write_folders": effectiveWriteFolders])
+            return try content(["read_only": readOnly, "allow_native": allowNative, "write_folders": effectiveWriteFolders, "mode": toolMode.rawValue])
         case "get_note":
             let note = try reader.note(s("ref")!), format = s("format") ?? "markdown"
             let rendered = format == "outline"
                 ? String(decoding: try NotePresentation.json(note.document?.outline() ?? []), as: UTF8.self)
                 : try NotePresentation.render(note, format: format, attachments: a["attachments"] as? Bool ?? true)
-            let value = textPage(rendered, offset: offset, limit: min(a["limit"] == nil ? 16_000 : limit, 16_000))
+            let value = try textPage(rendered, offset: offset, limit: min(a["limit"] == nil ? 16_000 : limit, 16_000))
             var result: [String: Any] = ["summary": try NotePresentation.object(note.summary), "format": format, "body": value.0, "offset": offset, "truncated": value.1 != nil]
+            result["revision"] = ConcurrencyGuard.revision(note)
             if let next = value.1 { result["next_offset"] = next }
-            if format == "json", value.1 == nil { result["note"] = try JSONSerialization.jsonObject(with: Data(rendered.utf8)) }
-            if format == "outline", value.1 == nil { result["outline"] = try JSONSerialization.jsonObject(with: Data(rendered.utf8)) }
+            if offset == 0, value.1 == nil, format == "json" || format == "outline" {
+                result[format == "json" ? "note" : "outline"] = try JSONSerialization.jsonObject(with: Data(rendered.utf8))
+            }
+            if !note.attachments.isEmpty || note.document?.tables?.isEmpty == false { result["has_attachments"] = true }
             return try content(result)
         case "history":
             let note = try reader.note(s("ref")!)
-            let snapshots = try SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots")).history(note.summary.id.uuid)
+            let snapshots = try snapshotStore.history(note.summary.id.uuid)
             return try content(["note_id": note.summary.id.uuid, "snapshots": NotePresentation.object(snapshots)])
         case "diff":
             let note = try reader.note(s("ref")!)
-            let snapshot = try SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-                .load(note.summary.id.uuid, snapshot: s("snapshot"))
+            let snapshot = try snapshotStore.load(note.summary.id.uuid, snapshot: s("snapshot"))
             let current = note.document?.markdown(attachments: note.attachments) ?? ""
             return try content(["note_id": note.summary.id.uuid, "snapshot": snapshot.info.id,
                                 "diff": SnapshotLineDiff.unified(snapshot: snapshot.markdown, current: current)])
@@ -1231,8 +1368,12 @@ public final class MCPServer: @unchecked Sendable {
             let values = try selected.map { ref -> [String: Any] in
                 let note = try reader.note(ref)
                 let rendered = try NotePresentation.render(note, format: format, attachments: true)
-                return ["summary": try NotePresentation.object(note.summary), "format": format,
-                        "body": textPage(rendered, offset: 0, limit: max(1_000, 16_000 / max(1, selected.count))).0]
+                let page = try textPage(rendered, offset: 0, limit: max(1_000, 16_000 / max(1, selected.count)))
+                var item: [String: Any] = ["summary": try NotePresentation.object(note.summary), "format": format,
+                                           "revision": ConcurrencyGuard.revision(note),
+                                           "body": page.0, "offset": 0, "truncated": page.1 != nil]
+                if let next = page.1 { item["next_offset"] = next }
+                return item
             }
             let next = offset + selected.count
             var result: [String: Any] = ["notes": values, "offset": offset, "limit": maximum, "total": refs.count, "truncated": next < refs.count]
@@ -1244,15 +1385,17 @@ public final class MCPServer: @unchecked Sendable {
                                   pinnedOnly: b("pinned"), tag: s("tag"), modifiedAfter: try s("since").map { try NotePresentation.date($0) },
                                   modifiedBefore: try s("until").map { try NotePresentation.date($0) },
                                   attachmentKinds: try attachmentKinds(s("has")))
-            let all = try reader.notes(query, sort: sort)
-            var result = try stableNotePage(all, sort: sort, cursor: s("cursor"), limit: limit)
+            let page = try ReadCursorPaging.page(reader, query: query, sort: sort, cursor: s("cursor"), limit: min(limit, 1000))
+            var result = try stableNotePage(page, sort: sort, limit: limit)
             result["notes"] = result.removeValue(forKey: "items")
             return try content(result)
         case "query_notes":
-            let index = LocalNotesIndex(url: stateRoot.appendingPathComponent("index.sqlite"))
-            _ = try index.update(from: reader, rebuild: b("rebuild"))
-            let all = try index.search(s("query")!, folder: s("folder"), limit: 5000)
-            var result = try stableHitPage(all, cursor: s("cursor"), limit: limit)
+            let check = { if context.cancellation.isCancelled { throw MCPRequestCancelled() } }
+            _ = try searchIndex.update(from: reader, rebuild: b("rebuild"), checkCancellation: check)
+            let hits = try searchIndex.searchPage(s("query")!, folder: s("folder"), cursor: s("cursor"), limit: min(limit, 1000), groupBy: s("group_by").flatMap(SearchGrouping.init), checkCancellation: check)
+            var result = try stableHitPage(hits, limit: limit)
+            result["coverage"] = try NotePresentation.object(hits.coverage)
+            result["groups"] = hits.groups
             result["hits"] = result.removeValue(forKey: "items")
             return try content(result)
         case "list_attachments": return try content(["attachments": NotePresentation.object(reader.attachments(s("ref")!))])
@@ -1298,12 +1441,12 @@ public final class MCPServer: @unchecked Sendable {
         // MARK: w9-ux end
         case "get_raw_note":
             let raw = try String(decoding: NotePresentation.json(reader.rawNote(s("ref")!)), as: UTF8.self)
-            let value = textPage(raw, offset: offset, limit: min(a["limit"] == nil ? 16_000 : limit, 16_000))
+            let value = try textPage(raw, offset: offset, limit: min(a["limit"] == nil ? 16_000 : limit, 16_000))
             var result: [String: Any] = ["json": value.0, "offset": offset, "truncated": value.1 != nil]
             if let next = value.1 { result["next_offset"] = next }
             return try content(result)
         case "related_notes":
-            let note = try reader.note(s("ref")!), backlinks = try reader.backlinks(note.summary.id.uuid)
+            let note = try reader.note(s("ref")!), backlinks = try reader.backlinks("id:" + note.summary.id.uuid)
             let candidates = try reader.notes(NoteQuery()).filter { $0.id.uuid != note.summary.id.uuid }
             let tagSet = Set(note.summary.tags)
             let related = candidates.filter { !tagSet.isDisjoint(with: $0.tags) || backlinks.contains($0) }
@@ -1325,19 +1468,23 @@ public final class MCPServer: @unchecked Sendable {
             let report = try SingleFileSync(reader: reader, writer: nil).diff(URL(fileURLWithPath: s("path")!))
             return try content(["engine": "filesystem", "report": NotePresentation.object(report)])
         case "file_push":
+            guard readFidelity == "full" else { throw NotesError("limited_read_unsupported", "File push needs full Notes access to check attachments and sharing.") }
             let path = URL(fileURLWithPath: s("path")!)
+            let source = try SingleFileSync.readSource(at: path, expectSHA256: s("expect_file_sha256"))
+            let markdown = MarkdownFile.parse(source, fallbackTitle: path.deletingPathExtension().lastPathComponent)
+            guard let noteID = markdown.noteID else { throw NotesError("invalid_file", "The Markdown file must contain notes-id front matter.") }
+            let note = try reader.note("id:" + noteID), paths = [note.summary.folderPath]
             if b("dry_run") {
-                let report = try SingleFileSync(reader: reader, writer: nil).push(from: path, dryRun: true)
-                return try content(["engine": "scripting", "dry_run": true, "report": NotePresentation.object(report)])
+                try checkWrite(tool: tool, arguments: a, note: note, paths: paths, engine: "scripting")
+                let report = try SingleFileSync(reader: reader, writer: nil).push(from: path, dryRun: true, reviewed: (source, note))
+                return try content(["engine": "scripting", "dry_run": true, "report": NotePresentation.object(report),
+                                    "revision": ConcurrencyGuard.revision(note), "file_sha256": SingleFileSync.sourceSHA256(source)])
             }
             guard !readOnly, let writer else { throw NotesError("read_only", "Writing is disabled.") }
-            let markdown = MarkdownFile.parse(try InputFile.readText(path, kind: "Markdown file", maxBytes: InputFile.maxTextBytes), fallbackTitle: path.deletingPathExtension().lastPathComponent)
-            guard let noteID = markdown.noteID else { throw NotesError("invalid_file", "The Markdown file must contain notes-id front matter.") }
-            let note = try reader.note(noteID), paths = [note.summary.folderPath]
             return try safeWrite(tool: tool, arguments: a, note: note, paths: paths, engine: "scripting", snapshotNotes: [note]) {
                 do {
                     let guarded = ScriptingRewriteGuard(writer: writer, reader: reader, allowDowngrade: b("allow_downgrade"))
-                    let report = try SingleFileSync(reader: reader, writer: guarded).push(from: path)
+                    let report = try SingleFileSync(reader: reader, writer: guarded).push(from: path, reviewed: (source, note))
                     return (WriteResult(outcome: .verified, noteID: note.summary.id, message: report.message), try NotePresentation.object(report), nil)
                 } catch NotesSyncError.writeUnknown(let message) {
                     return (WriteResult(outcome: .unknown, noteID: note.summary.id, message: message), nil, nil)
@@ -1346,17 +1493,60 @@ public final class MCPServer: @unchecked Sendable {
         // MARK: w3-export end
         case "sync_notes":
             guard !readOnly, let writer else { throw NotesError("read_only", "Writing is disabled.") }
-            let folder = s("folder")!, paths = try folderPaths(folder)
-            let notes = try reader.notes(NoteQuery(folder: folder)).compactMap { try? reader.note($0.id.uuid) }
-            return try safeWrite(tool: tool, arguments: a, note: nil, paths: paths, engine: "scripting", snapshotNotes: notes) {
+            guard readFidelity == "full" else { throw NotesError("limited_read_unsupported", "Folder sync needs full Notes access to check attachments and sharing.") }
+            let reference = s("folder")!, root = try folder(reference)
+            guard !root.id.isEmpty, !root.accountID.isEmpty, !root.path.isEmpty, !root.isSmartFolder, !root.isRecentlyDeleted else {
+                throw NotesError("invalid_folder", "Choose an active Notes folder with a known account.")
+            }
+            try checkWrite(tool: tool, arguments: a, note: nil, paths: [root.path], engine: "scripting")
+            let options = SyncOptions(directory: URL(fileURLWithPath: s("directory")!), folder: reference,
+                                      propagateDeletes: b("propagate_deletes"), dryRun: b("dry_run"), expectedRoot: root)
+            func validate(_ note: Note) throws {
+                try self.checkWrite(tool: tool, arguments: a, note: note, paths: [note.summary.folderPath], engine: "scripting")
+            }
+            if options.dryRun {
+                let report = try MarkdownSync(reader: reader, writer: nil, checkWrite: validate).run(options)
+                let clean = a.filter { !["dry_run", "idempotency_key", "if_modified", "expect_revision", "write_folders"].contains($0.key) }
+                let preview: [String: Any] = ["dry_run": true, "tool": tool.name, "engine": "scripting",
+                                              "arguments": clean, "message": "No changes made."]
+                return try syncContent(report, key: "report", response: preview)
+            }
+
+            var snapshots: [String: Note] = [:]
+            for summary in try reader.notes(NoteQuery(account: root.accountID))
+                where summary.accountID == root.accountID && summary.folderPath.starts(with: root.path)
+                    && !summary.isDeleted && !summary.isLocked {
+                guard !summary.id.uuid.isEmpty, snapshots[summary.id.reference] == nil else {
+                    throw NotesError("invalid_note", "A note in the sync folder has a missing or duplicate ID.")
+                }
+                let note: Note
+                do { note = try reader.note(summary.id.reference) }
+                catch let error as NotesError where error.code == "body_unavailable" { continue }
+                guard note.summary.id.uuid == summary.id.uuid, note.summary.accountID == root.accountID,
+                      note.summary.folderPath == summary.folderPath, note.summary.folderID == summary.folderID, !note.summary.isDeleted else {
+                    throw NotesError("stale_note", "A note moved or changed identity before sync.")
+                }
+                if !note.summary.isLocked, note.document != nil { snapshots[summary.id.reference] = note }
+            }
+
+            return try safeWrite(tool: tool, arguments: a, note: nil, paths: [root.path], engine: "scripting", snapshotNotes: Array(snapshots.values)) {
                 let guarded = ScriptingRewriteGuard(writer: writer, reader: reader, allowDowngrade: b("allow_downgrade"))
-                let report = try MarkdownSync(reader: reader, writer: guarded).run(SyncOptions(directory: URL(fileURLWithPath: s("directory")!), folder: folder, propagateDeletes: b("propagate_deletes")))
-                return (WriteResult(outcome: .verified, message: "Sync pass completed."), try NotePresentation.object(report), nil)
+                let sync = MarkdownSync(reader: reader, writer: guarded, checkWrite: { [snapshots] note in
+                    guard let saved = snapshots[note.summary.id.reference], NoteRevision.value(saved) == NoteRevision.value(note) else {
+                        throw NotesError("stale_note", "The note has changed since the backup for this sync pass.")
+                    }
+                    try validate(note)
+                })
+                do {
+                    let report = try sync.run(options)
+                    return (WriteResult(outcome: .verified, message: "Sync pass completed."), report, nil)
+                } catch NotesSyncError.writeUnknown(let message) {
+                    return (WriteResult(outcome: .unknown, message: message), nil, nil)
+                }
             }
         // MARK: w3-read begin
         case "index_status":
-            let index = LocalNotesIndex(url: stateRoot.appendingPathComponent("index.sqlite"))
-            return try content(["index": NotePresentation.object(try index.status()), "job": NotePresentation.object(NotesIndexJobs.status())])
+            return try content(["index": NotePresentation.object(try searchIndex.status()), "job": NotePresentation.object(NotesIndexJobs.status(at: indexProgressURL))])
         case "get_attachment":
             return try attachmentContent(ref: s("ref")!, attachmentID: s("attachment_id")!)
         case "anchor_add":
@@ -1403,6 +1593,15 @@ public final class MCPServer: @unchecked Sendable {
         }
     }
 
+    private func checkedMoveDestination(id: String, accountID: String, path: [String]) throws -> Folder {
+        // A deleted folder's ID must never resolve to another folder's display name.
+        let matches = try reader.folders(account: nil).filter { $0.id == id }
+        guard matches.count == 1, let current = matches.first, current.accountID == accountID, current.path == path else {
+            throw NotesError("stale_folder", "The destination folder changed. Review the move again.")
+        }
+        return current
+    }
+
     private func callScriptingWrite(_ tool: Tool, _ a: [String: Any]) throws -> [String: Any] {
         func s(_ key: String) -> String? { a[key] as? String }
         func b(_ key: String) -> Bool { a[key] as? Bool ?? false }
@@ -1418,18 +1617,41 @@ public final class MCPServer: @unchecked Sendable {
             }
             return try content(["results": results])
         }
-        let noteTools = Set(["append_to_note", "prepend_to_note", "update_note", "write_markdown", "insert_under_heading", "replace_section", "replace_text", "rename_note", "move_note", "delete_note"])
+        let noteTools = Self.bodyEdits.union(["rename_note", "move_note", "delete_note"])
         let note = try noteTools.contains(tool.name) ? s("ref").flatMap { try reader.note($0) } : nil
-        let bodyRewriteTools = Set(["append_to_note", "prepend_to_note", "update_note", "write_markdown", "insert_under_heading", "replace_section", "replace_text"])
-        if bodyRewriteTools.contains(tool.name), let note {
+        if Self.bodyEdits.contains(tool.name), let note {
             try SnapshotRestorePolicy.requireScriptingBodyRewriteAllowed(note, allowDowngrade: b("allow_downgrade"))
         }
-        let paths = try writePaths(tool: tool, arguments: a, note: note)
-        return try safeWrite(tool: tool, arguments: a, note: note, paths: paths, engine: "scripting") {
+        var arguments = a
+        let destination: Folder?
+        let paths: [[String]]
+        if tool.name == "move_note", let note, let ref = s("folder") {
+            let target: Folder
+            if let expected = a["expect_destination"] {
+                guard let expected = expected as? [String: Any], expected.count == 3,
+                      expected["id"] as? String == ref, let accountID = expected["accountID"] as? String,
+                      let path = expected["path"] as? [String] else {
+                    throw NotesError("stale_folder", "Use the destination ID, account and path from the move preview.")
+                }
+                target = try checkedMoveDestination(id: ref, accountID: accountID, path: path)
+            } else {
+                target = try folder(ref)
+            }
+            if b("dry_run") {
+                arguments["folder"] = target.id
+                arguments["expect_destination"] = ["id": target.id, "accountID": target.accountID, "path": target.path] as [String: Any]
+            }
+            destination = target
+            paths = [note.summary.folderPath, target.path]
+        } else {
+            destination = nil
+            paths = try writePaths(tool: tool, arguments: a, note: note)
+        }
+        return try safeWrite(tool: tool, arguments: arguments, note: note, paths: paths, engine: "scripting") {
             guard !readOnly, let writer else { throw NotesError("read_only", "Writing is disabled.") }
             let result: WriteResult
             // MARK: w9-ux begin
-            let resolvedRef = note?.summary.id.uuid ?? s("ref")
+            let resolvedRef = note?.summary.id.reference ?? s("ref")
             switch tool.name {
             case "create_note": result = try writer.createNote(title: s("title")!, markdown: s("body")!, folder: s("folder"))
             case "append_to_note": result = try writer.appendToNote(resolvedRef!, markdown: s("body")!)
@@ -1439,11 +1661,13 @@ public final class MCPServer: @unchecked Sendable {
             case "replace_section": result = try writer.replaceSection(resolvedRef!, heading: s("heading")!, markdown: s("body")!, allowAttachmentLoss: b("allow_attachment_loss"))
             case "replace_text": result = try writer.replaceText(resolvedRef!, find: s("find")!, replacement: s("replacement")!, allowAttachmentLoss: b("allow_attachment_loss"))
             case "rename_note": result = try writer.renameNote(resolvedRef!, title: s("title")!)
-            case "move_note": result = try writer.moveNote(resolvedRef!, toFolder: s("folder")!)
+            case "move_note":
+                guard let destination else { throw NotesError("folder_not_found", "A destination folder is required.") }
+                let current = try checkedMoveDestination(id: destination.id, accountID: destination.accountID, path: destination.path)
+                result = try writer.moveNote(resolvedRef!, toFolder: current.coreDataID ?? current.id)
             case "delete_note": result = try writer.deleteNote(resolvedRef!)
             case "create_folder": result = try writer.createFolder(name: s("name")!, parent: s("parent"), account: s("account"))
             case "rename_folder": result = try writer.renameFolder(s("ref")!, name: s("name")!)
-            case "move_folder": result = try writer.moveFolder(s("ref")!, toParent: s("parent"), account: s("account"))
             case "delete_folder": result = try writer.deleteFolder(s("ref")!)
             default: throw NotesError("unknown_tool", "Unknown tool.")
             }
@@ -1467,9 +1691,9 @@ public final class MCPServer: @unchecked Sendable {
     private func nativeUndoDispatch(_ action: JournalRestoreAction, allowShared: Bool) throws -> NativeUndoDispatch {
         var arguments: [String: Any] = ["allow_shared": allowShared]
         func noteDispatch(_ noteID: String, tool: String, values: [String: Any]) throws -> NativeUndoDispatch {
-            let note = try reader.note(noteID)
+            let note = try reader.note("id:" + noteID)
             return NativeUndoDispatch(note: note, paths: [note.summary.folderPath], tool: tool,
-                                      arguments: arguments.merging(values.merging(["ref": note.summary.id.uuid]) { _, new in new }) { _, new in new })
+                                      arguments: arguments.merging(values.merging(["ref": note.summary.id.reference]) { _, new in new }) { _, new in new })
         }
         func cropText(_ value: ScanCrop) -> String {
             "\(value.bottomLeft.x),\(value.bottomLeft.y);\(value.bottomRight.x),\(value.bottomRight.y);\(value.topLeft.x),\(value.topLeft.y);\(value.topRight.x),\(value.topRight.y)"
@@ -1595,14 +1819,12 @@ public final class MCPServer: @unchecked Sendable {
               let snapshotID = entry.snapshotID, let postRevision = entry.postRevision else {
             throw NotesError("journal_preimage_missing", "The operation has no exact snapshot and verified post-write revision.")
         }
-        let current = try reader.note(noteID)
+        let current = try reader.note("id:" + noteID)
         guard ConcurrencyGuard.revision(current) == postRevision else {
             throw NotesError("undo_conflict", "The note changed after journal operation \(entry.id); refusing to overwrite later edits.")
         }
-        let snapshot = try SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-            .loadRestorable(current.summary.id.uuid, snapshot: snapshotID)
-        let snapshotStore = SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-        var dispatch: [String: Any] = ["ref": current.summary.id.uuid,
+        let snapshot = try snapshotStore.loadRestorable(current.summary.id.uuid, snapshot: snapshotID)
+        var dispatch: [String: Any] = ["ref": current.summary.id.reference,
                                        "_snapshot_note": snapshot.note,
                                        "_expected_revision": ConcurrencyGuard.revision(current),
                                        "allow_shared": allowShared]
@@ -1621,10 +1843,8 @@ public final class MCPServer: @unchecked Sendable {
 
     private func callNativeRevert(_ tool: Tool, _ arguments: [String: Any], nativeHandler: MCPNativeHandler) throws -> [String: Any] {
         let current = try reader.note(arguments["ref"] as! String)
-        let snapshot = try SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-            .loadRestorable(current.summary.id.uuid, snapshot: arguments["snapshot"] as? String)
-        let snapshotStore = SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-        var dispatch: [String: Any] = ["ref": current.summary.id.uuid,
+        let snapshot = try snapshotStore.loadRestorable(current.summary.id.uuid, snapshot: arguments["snapshot"] as? String)
+        var dispatch: [String: Any] = ["ref": current.summary.id.reference,
                                       "_snapshot_note": snapshot.note,
                                       "_expected_revision": ConcurrencyGuard.revision(current),
                                       "allow_shared": arguments["allow_shared"] as? Bool ?? false]
@@ -1660,14 +1880,14 @@ public final class MCPServer: @unchecked Sendable {
                                     "arguments": arguments, "message": "No changes made."])
             }
             var dispatch = arguments
-            dispatch["ref"] = note.summary.id.uuid
+            dispatch["ref"] = note.summary.id.reference
             let value = try nativeHandler(tool.name, dispatch)
             return try content(["engine": "native", "value": try JSONSerialization.jsonObject(with: value.value)])
         }
         if !tool.write {
             var dispatch = arguments
             if ["attachment_markup_inspect", "attachment_markup_list"].contains(tool.name) {
-                dispatch["ref"] = try reader.note(arguments["ref"] as! String).summary.id.uuid
+                dispatch["ref"] = try reader.note(arguments["ref"] as! String).summary.id.reference
             }
             let value = try nativeHandler(tool.name, dispatch)
             return try content(["engine": "native", "value": try JSONSerialization.jsonObject(with: value.value)])
@@ -1678,7 +1898,7 @@ public final class MCPServer: @unchecked Sendable {
             let frozen = try FrozenAttachmentMarkup(file: source)
             var dispatch = arguments
             dispatch.removeValue(forKey: "path")
-            dispatch["ref"] = note.summary.id.uuid
+            dispatch["ref"] = note.summary.id.reference
             dispatch["_markup_data"] = frozen.data
             var recorded = arguments
             recorded.removeValue(forKey: "path")
@@ -1697,8 +1917,8 @@ public final class MCPServer: @unchecked Sendable {
             let note = try reader.note(arguments["ref"] as! String)
             let source = try reader.note(arguments["source_ref"] as! String)
             var dispatch = arguments
-            dispatch["ref"] = note.summary.id.uuid
-            dispatch["source_ref"] = source.summary.id.uuid
+            dispatch["ref"] = note.summary.id.reference
+            dispatch["source_ref"] = source.summary.id.reference
             var recorded = arguments
             recorded["source_ref"] = source.summary.id.uuid
             return try safeWrite(tool: tool, arguments: recorded, note: note,
@@ -1824,15 +2044,16 @@ public final class MCPServer: @unchecked Sendable {
             }
         }
         if tool.name == "move_folder" {
-            let source = try folder(arguments["ref"] as! String)
-            let destination = try (arguments["parent"] as? String).map(folder)
-            let notes = try reader.notes(NoteQuery()).filter { $0.folderPath.starts(with: source.path) }
-                .map { try reader.note($0.id.uuid) }
+            let move = try FolderMovePlan(reader: reader, ref: arguments["ref"] as! String,
+                                          parent: arguments["parent"] as? String, account: arguments["account"] as? String)
             var dispatch = arguments
-            dispatch["ref"] = source.id
-            dispatch["parent"] = destination?.id
-            let paths = [source.path, (destination?.path ?? []) + [source.name]]
-            return try safeWrite(tool: tool, arguments: arguments, note: nil, paths: paths, engine: "native", snapshotNotes: notes) {
+            dispatch["ref"] = move.source.id
+            dispatch["parent"] = move.destination?.id
+            dispatch["account"] = move.source.accountID
+            try checkWrite(tool: tool, arguments: dispatch, note: nil, paths: move.affectedPaths, engine: "native")
+            let notes = try dispatch["dry_run"] as? Bool == true ? [] : move.notesForBackup(reader: reader)
+            return try safeWrite(tool: tool, arguments: dispatch, note: nil, paths: move.affectedPaths, engine: "native", snapshotNotes: notes) {
+                try move.checkFolders(reader: reader)
                 let value = try nativeHandler(tool.name, dispatch)
                 guard let result = value.result else { throw NotesError("invalid_native_result", "The native write did not return a write result.") }
                 return (result, try JSONSerialization.jsonObject(with: value.value), value.operationID)
@@ -1919,7 +2140,7 @@ public final class MCPServer: @unchecked Sendable {
         // MARK: w4-format end
         var targetNotes: [Note] = []
         if let ref = arguments["ref"] as? String { targetNotes = [try reader.note(ref)] }
-        else if let tag = arguments["tag"] as? String { targetNotes = try reader.notes(NoteQuery(tag: tag)).map { try reader.note($0.id.uuid) } }
+        else if let tag = arguments["tag"] as? String { targetNotes = try reader.notes(NoteQuery(tag: tag)).map { try reader.note("id:" + $0.id.uuid) } }
         var paths = targetNotes.map(\.summary.folderPath)
         var dispatchArguments = arguments
         if tool.name == "create_report", let title = arguments["title"] as? String {
@@ -1941,9 +2162,12 @@ public final class MCPServer: @unchecked Sendable {
         if tool.name == "drawing_create", let folder = arguments["folder"] as? String { paths += try folderPaths(folder) }
         // MARK: w9-paper end
         let note = targetNotes.first
-        if let note { dispatchArguments["ref"] = note.summary.id.uuid }
+        if let note { dispatchArguments["ref"] = note.summary.id.reference }
+        if let note, Self.bodyEdits.contains(tool.name) {
+            dispatchArguments["_reviewedNote"] = NativeWriteExpectation(note: note)
+        }
         if tool.name == "link_add", let target = arguments["target"] as? String {
-            dispatchArguments["target"] = try reader.summary(target).id.uuid
+            dispatchArguments["target"] = try reader.summary(target).id.reference
         }
         var recordedArguments = arguments
         if tool.name == "set_quick_note", let note {
@@ -2111,10 +2335,50 @@ public final class MCPServer: @unchecked Sendable {
         }
     }
 
-    private func safeWrite(tool: Tool, arguments: [String: Any], note: Note?, paths: [[String]], engine: String,
-                           snapshotNotes: [Note] = [],
-                           finishArguments: (() -> [String: Any])? = nil,
-                           action: () throws -> (WriteResult, Any?, String?)) throws -> [String: Any] {
+    private func attachUpload(_ tool: Tool, params: [String: Any], arguments: [String: Any],
+                              context: MCPRequestContext) throws -> [String: Any] {
+        guard let nativeHandler, let ref = arguments["ref"] as? String, arguments["engine"] as? String != "scripting" else {
+            throw NotesError("native_required", "Attachments require the native engine.")
+        }
+        let note = try reader.note(ref)
+        guard !note.summary.isLocked else { throw NotesError("note_locked", "Unlock the note in Apple Notes first.") }
+        let paths = [note.summary.folderPath]
+        // Reject forbidden targets before reserving space. A retry resolves the
+        // note again and checks its current revision, sharing state and folder.
+        try checkWrite(tool: tool, arguments: arguments, note: note, paths: paths, engine: "native")
+        let canUpload = context.settings(for: MCPProtocol.filesExtension)?["upload"] is [String: Any]
+        switch try uploads.prepare(params: params, canUpload: canUpload, target: note) {
+        case .pending(let next): return next
+        case .ready(let file):
+            var recorded = arguments
+            recorded.removeValue(forKey: "file")
+            recorded["filename"] = file.sourceName
+            recorded["file_bytes"] = file.byteCount
+            recorded["source_sha256"] = file.sha256
+            return try safeWrite(tool: tool, arguments: recorded, note: note, paths: paths, engine: "native", snapshotNotes: [note]) {
+                var dispatch = recorded
+                dispatch["ref"] = note.summary.id.reference
+                dispatch["_frozen"] = file
+                dispatch["_reviewedNote"] = NativeWriteExpectation(note: note)
+                let value: MCPNativeResult
+                do { value = try nativeHandler(tool.name, dispatch) }
+                catch {
+                    // Cocoa errors can include the private URL in their message.
+                    throw NotesError((error as? NotesError)?.code ?? "attachment_failed", "Could not attach the uploaded file. Check the note before retrying.")
+                }
+                guard var result = value.result else { throw NotesError("invalid_native_result", "No attachment write result.") }
+                if result.message != nil { result.message = "Attachment write: \(result.outcome.rawValue). Check the note before retrying." }
+                var details: [String: Any] = ["size": file.byteCount, "sha256": file.sha256]
+                if let info = try? JSONDecoder().decode(NativeAttachmentResult.self, from: value.value) {
+                    details["attachmentID"] = info.attachmentID
+                    details["position"] = info.position
+                }
+                return (result, details, value.operationID)
+            }
+        }
+    }
+
+    private func checkWrite(tool: Tool, arguments: [String: Any], note: Note?, paths: [[String]], engine: String) throws {
         let serverAllowlist = WriteAllowlist(writeFolders ?? ProcessInfo.processInfo.environment["NOTESCLI_WRITE_FOLDERS"])
         let requestAllowlist = WriteAllowlist(arguments["write_folders"] as? String)
         let allowlists = [serverAllowlist, requestAllowlist].filter(\.isRestricted)
@@ -2135,10 +2399,64 @@ public final class MCPServer: @unchecked Sendable {
                 guard engine == "native" else { throw NotesError("native_required", "Shared-note writes require MCP native mode so Notes can check write permission.") }
             }
         }
+    }
+
+    private func prependPreview(_ body: String, to before: String, document: NoteDocument, engine: String) -> String {
+        guard !body.isEmpty else { return before }
+        // Notes' native editor keeps the first paragraph. Automation inserts after
+        // the first title, or at the very start if the document has no title.
+        var line = 0
+        if engine == "scripting" {
+            guard let title = document.outline().first(where: { $0.level == 1 }) else {
+                return body + (before.isEmpty || body.hasSuffix("\n") ? "" : "\n") + before
+            }
+            line = (document.text as NSString).substring(to: title.offset).utf8.lazy.filter { $0 == 10 }.count
+        }
+        var lines = before.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        lines.insert(body, at: min(line + 1, lines.count))
+        return lines.joined(separator: "\n") + (before.hasSuffix("\n") && lines.count > line + 2 ? "\n" : "")
+    }
+
+    private func safeWrite(tool: Tool, arguments: [String: Any], note: Note?, paths: [[String]], engine: String,
+                           snapshotNotes: [Note] = [],
+                           finishArguments: (() -> [String: Any])? = nil,
+                           action: () throws -> (WriteResult, Any?, String?)) throws -> [String: Any] {
+        try checkWrite(tool: tool, arguments: arguments, note: note, paths: paths, engine: engine)
         if arguments["dry_run"] as? Bool == true {
             var clean = arguments
             for key in ["dry_run", "idempotency_key", "if_modified", "expect_revision", "write_folders"] { clean.removeValue(forKey: key) }
-            return try content(["dry_run": true, "tool": tool.name, "engine": engine, "arguments": clean, "message": "No changes made."])
+            var preview: [String: Any] = ["dry_run": true, "tool": tool.name, "engine": engine, "arguments": clean, "message": "No changes made."]
+            if let note {
+                preview["revision"] = ConcurrencyGuard.revision(note)
+                preview["summary"] = try NotePresentation.object(note.summary)
+                if ["append_to_note", "update_note", "prepend_to_note", "write_markdown"].contains(tool.name),
+                   !note.summary.isLocked, let body = clean["body"] as? String, let document = note.document {
+                    // Use exactly the Markdown shown by get_note, including paragraph spacing.
+                    let before = try NotePresentation.render(note, format: "markdown", attachments: true)
+                    let after: String
+                    switch tool.name {
+                    case "prepend_to_note": after = prependPreview(body, to: before, document: document, engine: engine)
+                    case "append_to_note":
+                        let separator = before.isEmpty || before.hasSuffix("\n") || body.isEmpty ? "" : "\n"
+                        after = before + separator + body
+                    default: after = body
+                    }
+                    // Count JSON escaping too. A large draft is already in the
+                    // editor, so send just enough to verify both local strings.
+                    if before.utf8.count + after.utf8.count + body.utf8.count <= Self.textLimit {
+                        preview["preview"] = ["before": before, "after": after]
+                        if try JSONSerialization.data(withJSONObject: preview).count <= Self.textLimit {
+                            return try content(preview)
+                        }
+                    }
+                    clean.removeValue(forKey: "body")
+                    preview["arguments"] = clean
+                    preview["preview"] = ["before_sha256": FrozenAttachmentInput.hash(Data(before.utf8)),
+                                          "body_sha256": FrozenAttachmentInput.hash(Data(body.utf8))]
+                }
+            }
+            return try content(preview)
         }
         try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var recorded = arguments
@@ -2148,43 +2466,29 @@ public final class MCPServer: @unchecked Sendable {
         let journal = try WriteJournal(url: stateRoot.appendingPathComponent("journal.sqlite"))
         let begun = try journal.begin(operation: tool.name, arguments: data, idempotencyKey: arguments["idempotency_key"] as? String)
         if begun.replayed {
-            if let result = begun.entry.result { return try content(["engine": engine, "result": NotePresentation.object(result), "replayed": true]) }
+            if let result = begun.entry.result {
+                return try content(["engine": engine, "result": NotePresentation.object(result), "replayed": true, "journalID": begun.entry.id],
+                                   isError: result.outcome == .unknown || result.outcome == .rolledBack)
+            }
             throw NotesError("write_outcome_unknown", "The recorded operation has an unresolved outcome.")
         }
         do {
             var snapshotIDs: [String: String] = [:]
-            let snapshotStore = SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots"))
-            if !snapshotNotes.isEmpty {
-                for target in snapshotNotes {
-                    let payloads = engine == "native" && target.attachments.contains(where: { $0.kind == "drawing" })
-                        ? try NativeNotesWriter().snapshotDrawingPayloads(target.summary.id.uuid) : [:]
-                    let scanMarkupPayloads = engine == "native"
-                        && target.attachments.contains(where: { $0.kind == "scan" || ($0.markupDataBytes ?? 0) > 0 })
-                        ? try SQLiteNotesStore(refresh: true).scanMarkupPayloads(target.summary.id.uuid) : [:]
-                    let paperBundlePayloads = engine == "native"
-                        && target.attachments.contains(where: { $0.typeUTI.lowercased().contains("paper") })
-                        ? try NativeNotesWriter().snapshotPaperBundlePayloads(target.summary.id.uuid) : [:]
-                    let linkPayloads = engine == "native" && target.attachments.contains(where: {
-                        $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
-                    }) ? try NativeNotesWriter().snapshotLinkPayloads(target.summary.id.uuid) : [:]
-                    snapshotIDs[target.summary.id.uuid] = try snapshotStore.save(
-                        target, drawingPayloads: payloads, paperBundlePayloads: paperBundlePayloads,
-                        linkPayloads: linkPayloads,
-                        scanMarkupPayloads: scanMarkupPayloads
-                    ).id
-                }
-            } else if tool.destructive, let note {
-                let payloads = engine == "native" && note.attachments.contains(where: { $0.kind == "drawing" })
-                    ? try NativeNotesWriter().snapshotDrawingPayloads(note.summary.id.uuid) : [:]
-                let scanMarkupPayloads = engine == "native"
+            var targets = snapshotNotes
+            if targets.isEmpty, tool.destructive, let note { targets = [note] }
+            let captureNativePayloads = engine == "native" && !isolatedSample
+            for note in targets {
+                let payloads = captureNativePayloads && note.attachments.contains(where: { $0.kind == "drawing" })
+                    ? try NativeNotesWriter().snapshotDrawingPayloads(note.summary.id.reference) : [:]
+                let scanMarkupPayloads = captureNativePayloads
                     && note.attachments.contains(where: { $0.kind == "scan" || ($0.markupDataBytes ?? 0) > 0 })
-                    ? try SQLiteNotesStore(refresh: true).scanMarkupPayloads(note.summary.id.uuid) : [:]
-                let paperBundlePayloads = engine == "native"
+                    ? try SQLiteNotesStore(refresh: true).scanMarkupPayloads(note.summary.id.reference) : [:]
+                let paperBundlePayloads = captureNativePayloads
                     && note.attachments.contains(where: { $0.typeUTI.lowercased().contains("paper") })
-                    ? try NativeNotesWriter().snapshotPaperBundlePayloads(note.summary.id.uuid) : [:]
-                let linkPayloads = engine == "native" && note.attachments.contains(where: {
+                    ? try NativeNotesWriter().snapshotPaperBundlePayloads(note.summary.id.reference) : [:]
+                let linkPayloads = captureNativePayloads && note.attachments.contains(where: {
                     $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
-                }) ? try NativeNotesWriter().snapshotLinkPayloads(note.summary.id.uuid) : [:]
+                }) ? try NativeNotesWriter().snapshotLinkPayloads(note.summary.id.reference) : [:]
                 snapshotIDs[note.summary.id.uuid] = try snapshotStore.save(
                     note, drawingPayloads: payloads, paperBundlePayloads: paperBundlePayloads,
                     linkPayloads: linkPayloads,
@@ -2192,10 +2496,18 @@ public final class MCPServer: @unchecked Sendable {
                 ).id
             }
             if let note, let snapshotID = snapshotIDs[note.summary.id.uuid] { recorded["snapshot_id"] = snapshotID }
-            if snapshotIDs.count > 1 { recorded["snapshot_ids"] = snapshotIDs }
+            if snapshotIDs.count > 1 || (note == nil && !snapshotIDs.isEmpty) { recorded["snapshot_ids"] = snapshotIDs }
             if !snapshotIDs.isEmpty {
                 let snapshotArguments = try JSONSerialization.data(withJSONObject: recorded, options: [.sortedKeys])
                 try journal.updateRecordedArguments(begun.entry.id, arguments: snapshotArguments)
+            }
+            // Snapshotting attachments can take time. Recheck the exact note we
+            // backed up before handing an edit to either writer.
+            if let note, arguments["expect_revision"] != nil || arguments["if_modified"] != nil ||
+                Self.bodyEdits.contains(tool.name) || ["move_note", "attach_upload"].contains(tool.name) {
+                let current = try reader.noteForWriteCheck(id: note.summary.id.uuid)
+                try ConcurrencyGuard.require(current, ifModified: nil, expectRevision: ConcurrencyGuard.revision(note))
+                try checkWrite(tool: tool, arguments: arguments, note: current, paths: paths + [current.summary.folderPath], engine: engine)
             }
             let started = Date().addingTimeInterval(-1)
             var (result, details, operationID) = try action()
@@ -2222,7 +2534,7 @@ public final class MCPServer: @unchecked Sendable {
                 undoMetadataChanged = true
             }
             if let note,
-               let current = try? reader.note(note.summary.id.uuid) {
+               let current = try? reader.noteForWriteCheck(id: note.summary.id.uuid) {
                 recorded["post_revision"] = ConcurrencyGuard.revision(current)
                 undoMetadataChanged = true
             }
@@ -2247,8 +2559,12 @@ public final class MCPServer: @unchecked Sendable {
             var value: [String: Any] = ["engine": engine, "result": try NotePresentation.object(result)]
             if let operationID { value["operationID"] = operationID }
             value["journalID"] = begun.entry.id
+            let isError = result.outcome == .unknown || result.outcome == .rolledBack
+            if let report = details as? SyncReport {
+                return try syncContent(report, key: "details", response: value, isError: isError)
+            }
             if let details { value["details"] = details }
-            return try content(value, isError: result.outcome == .unknown || result.outcome == .rolledBack)
+            return try content(value, isError: isError)
         } catch {
             try? journal.finish(begun.entry.id, outcome: .failed, message: String(describing: error))
             throw error
@@ -2262,7 +2578,7 @@ public final class MCPServer: @unchecked Sendable {
             return values
         }
         if tool.name == "create_note", let folder = arguments["folder"] as? String { return try folderPaths(folder) }
-        if ["create_folder", "rename_folder", "move_folder", "delete_folder"].contains(tool.name) {
+        if ["create_folder", "rename_folder", "delete_folder"].contains(tool.name) {
             var values: [[String]] = []
             if let ref = arguments["ref"] as? String { values += try folderPaths(ref) }
             if let parent = arguments["parent"] as? String { values += try folderPaths(parent) }
@@ -2299,6 +2615,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func readResource(_ params: [String: Any]) throws -> [String: Any] {
         guard let uri = params["uri"] as? String else { throw NotesError("invalid_resource", "uri is required.") }
+        if uri == NotesSkill.uri { return ["contents": [["uri": uri, "mimeType": "text/markdown", "text": NotesSkill.markdown]]] }
         if uri == MCPProtocol.widgetURI {
             return ["contents": [["uri": uri, "mimeType": MCPProtocol.appsMIMEType,
                                    "text": NotesMCPWidget.html, "_meta": NotesMCPWidget.contentMetadata]]]
@@ -2322,7 +2639,7 @@ public final class MCPServer: @unchecked Sendable {
             guard let query = arguments["query"] as? String else { throw NotesError("invalid_prompt", "query is required.") }
             return ["description": "Find and summarize matching notes", "messages": [["role": "user", "content": ["type": "text", "text": "Use search_notes for \"\(query)\". Summarize only the matching Notes content and cite note titles."]]]]
         case "weekly_review":
-            return ["description": "Review recent notes", "messages": [["role": "user", "content": ["type": "text", "text": "Use recent_notes with days=7. Group the results by topic and list unresolved checklist items."]]]]
+            return ["description": "Review recent notes", "messages": [["role": "user", "content": ["type": "text", "text": "Use list_notes with since=7d. Group the results by topic and list unresolved checklist items."]]]]
         default: throw NotesError("prompt_not_found", "Unknown prompt.")
         }
     }
@@ -2417,5 +2734,13 @@ public final class MCPServer: @unchecked Sendable {
         }
         if !discardingOversizedLine, !buffer.isEmpty { submit(buffer) }
         group.wait()
+        tasks.drain()
+    }
+
+    package func finishBackgroundTools() {
+        guard Thread.isMainThread else { tasks.drain(); return }
+        let stopped = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { [tasks] in tasks.drain(); stopped.signal() }
+        MCPRunLoopWaiter.wait(for: stopped)
     }
 }

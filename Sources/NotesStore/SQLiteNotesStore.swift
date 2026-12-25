@@ -2,7 +2,7 @@ import Foundation
 import NotesCore
 import PDFKit
 
-public final class SQLiteNotesStore: NotesReading, Sendable {
+public final class SQLiteNotesStore: IndexSnapshot, Sendable {
     public static var defaultDatabaseURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
     }
@@ -15,14 +15,46 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
     /// Unfetched cloud placeholder rows that are hidden from every listing.
     public let placeholderCount: Int
     private let notePKs: [String: Int64]
+    private let summaryOffsets: [Int64: Int]
     private let noteRows: [Int64: StoreRow]
     private let objectsByID: [String: StoreRow]
     private let attachmentRows: [Int64: [StoreRow]]
+    private let children: [Int64: [StoreRow]]
+    private let references = ReferenceIndex()
     private let canReadDefaultLocation: Bool
 
-    /// A process-wide snapshot is reused. `refresh` is for explicit refresh/read-back after automation.
-    public init(databaseURL: URL = SQLiteNotesStore.defaultDatabaseURL, groupContainerURL: URL? = nil, refresh: Bool = false) throws {
+    /// Reuse an unchanged snapshot unless the caller requests a fresh copy.
+    public convenience init(databaseURL: URL = SQLiteNotesStore.defaultDatabaseURL, groupContainerURL: URL? = nil, refresh: Bool = false) throws {
         let library = try SnapshotCache.shared.load(databaseURL, refresh: refresh)
+        self.init(library: library, databaseURL: databaseURL, groupContainerURL: groupContainerURL)
+    }
+
+    /// Never return a partial store: only these materialized results may escape.
+    /// A nil result asks the caller to fall back to the complete snapshot.
+    public static func directRecent(_ limit: Int, databaseURL: URL = defaultDatabaseURL) throws -> NotePage? {
+        guard (1...500).contains(limit) else { return nil }
+        let cap = limit + 16
+        let library = try SQLiteSnapshot.direct(databaseURL, scope: .recent(cap))
+        let store = SQLiteNotesStore(library: library, databaseURL: databaseURL, groupContainerURL: nil)
+        let page = try ReadCursorPaging.page(store, query: .init(), sort: .modified, cursor: nil, limit: limit)
+        // A deleted ancestor can hide a whole page. Never drop a cursor in that case.
+        if page.nextCursor == nil && store.summaries.count >= cap { return nil }
+        return page
+    }
+
+    public static func directNote(_ ref: String, databaseURL: URL = defaultDatabaseURL) throws -> Note? {
+        guard let scope = SQLiteSnapshot.Scope(noteReference: ref) else { return nil }
+        let library = try SQLiteSnapshot.direct(databaseURL, scope: scope)
+        let store = SQLiteNotesStore(library: library, databaseURL: databaseURL, groupContainerURL: nil)
+        let summary = try store.summary(ref)
+        // Nested media, inline links and galleries can refer to unrelated rows.
+        guard store.attachmentRows.isEmpty else { return nil }
+        let result = try store.note(for: summary)
+        guard result.document?.runs.contains(where: { $0.attachment != nil }) != true else { return nil }
+        return result
+    }
+
+    private init(library: StoreLibrary, databaseURL: URL, groupContainerURL: URL?) {
         self.library = library
         self.container = groupContainerURL ?? databaseURL.deletingLastPathComponent()
         self.canReadDefaultLocation = databaseURL.standardizedFileURL == Self.defaultDatabaseURL.standardizedFileURL
@@ -43,26 +75,32 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             return ""
         }
         let folders = library.rows("ICFolder")
-        var deletedFolderPKs = Set(folders.compactMap { row in
-            row.int("ZMARKEDFORDELETION") == 1 ? row.int("Z_PK") : nil
-        })
-        var changed = true
-        while changed {
-            changed = false
-            for row in folders {
-                guard let pk = row.int("Z_PK"), let parent = row.int("ZPARENT"), deletedFolderPKs.contains(parent) else { continue }
-                changed = deletedFolderPKs.insert(pk).inserted || changed
+        var deletedFolderPKs: Set<Int64> = []
+        var childFolders: [Int64: [Int64]] = [:]
+        for row in folders {
+            guard let pk = row.int("Z_PK") else { continue }
+            if let parent = row.int("ZPARENT") { childFolders[parent, default: []].append(pk) }
+            if row.int("ZMARKEDFORDELETION") == 1 || row.int("ZFOLDERTYPE") == 1 ||
+                row.int("ZISRECENTLYDELETED") == 1 || row.int("ZISTRASH") == 1 ||
+                row.string("ZIDENTIFIER")?.lowercased().contains("recentlydeleted") == true {
+                deletedFolderPKs.insert(pk)
+            }
+        }
+        var pending = Array(deletedFolderPKs)
+        while let parent = pending.popLast() {
+            for child in childFolders[parent] ?? [] where deletedFolderPKs.insert(child).inserted {
+                pending.append(child)
             }
         }
         var folderByPK: [Int64: Folder] = [:]
         for row in folders {
             guard let pk = row.int("Z_PK"), let id = row.string("ZIDENTIFIER") else { continue }
-            // Deleted folders stay as rows until iCloud confirms; unfetched ones are placeholders.
-            // Notes.app shows neither, so neither is a folder to the user.
+            // Keep the Recently Deleted folder itself, but hide folders beneath it or a deleted parent.
             if row.int("ZMARKEDFORDELETION") == 1 || row.int("ZNEEDSINITIALFETCHFROMCLOUD") == 1 { continue }
+            if let parent = row.int("ZPARENT"), deletedFolderPKs.contains(parent) { continue }
             let name = row.string("ZTITLE2", "ZTITLE1", "ZTITLE", "ZNAME") ?? ""
             let parent = row.int("ZPARENT").flatMap { library.objects[$0]?.string("ZIDENTIFIER") }
-            let deleted = row.int("ZFOLDERTYPE") == 1 || row.int("ZISRECENTLYDELETED", "ZISTRASH") == 1 || id.lowercased().contains("recentlydeleted")
+            let deleted = deletedFolderPKs.contains(pk)
             let smartQuery = row.string("ZSMARTFOLDERQUERYJSON")
             folderByPK[pk] = Folder(id: id, name: name, accountID: account(row), parentID: parent, path: [], isSmartFolder: row.int("ZFOLDERTYPE") == 2 || !(smartQuery ?? "").isEmpty, isRecentlyDeleted: deleted, noteCount: 0, smartFolderQuery: smartQuery, coreDataID: "x-coredata://\(library.storeUUID)/ICFolder/p\(pk)")
         }
@@ -80,10 +118,15 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         for row in library.objects.values { if let id = row.string("ZIDENTIFIER") { objectsByID[id.lowercased()] = row } }
         let noteEntities = library.entities["ICNote"] ?? []
         let noteKeys = Set(library.objects.compactMap { noteEntities.contains($0.value.int("Z_ENT") ?? -1) ? $0.key : nil })
-        for row in library.rows("ICAttachment") + library.rows("ICInlineAttachment") where row.int("ZMARKEDFORDELETION") != 1 {
+        var children: [Int64: [StoreRow]] = [:]
+        let attachmentTypes = (library.entities["ICAttachment"] ?? []).union(library.entities["ICInlineAttachment"] ?? [])
+        for row in library.objects.values where attachmentTypes.contains(row.int("Z_ENT") ?? -1) && row.int("ZMARKEDFORDELETION") != 1 {
+            if let owner = row.int("ZPARENTATTACHMENT", "ZPARENTATTACHMENT1") { children[owner, default: []].append(row) }
             let parent = row.int("ZNOTE1", "ZNOTE")
             if let parent, noteKeys.contains(parent) { attachmentRows[parent, default: []].append(row) }
         }
+        self.children = children
+        for key in attachmentRows.keys { attachmentRows[key]?.sort { ($0.int("Z_PK") ?? 0) < ($1.int("Z_PK") ?? 0) } }
         self.objectsByID = objectsByID; self.attachmentRows = attachmentRows
         var summaries: [NoteSummary] = [], pks: [String: Int64] = [:], noteRows: [Int64: StoreRow] = [:]
         var placeholders = Set<String>()
@@ -91,9 +134,10 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             guard let pk = row.int("Z_PK"), let uuid = row.string("ZIDENTIFIER") else { continue }
             noteRows[pk] = row
             let folderPK = row.int("ZFOLDER"), folder = folderPK.flatMap { folderByPK[$0] }
-            let deleted = row.int("ZMARKEDFORDELETION") == 1 || folder?.isRecentlyDeleted == true || folderPK.map(deletedFolderPKs.contains) == true
+            let deleted = row.int("ZMARKEDFORDELETION") == 1 || folderPK.map(deletedFolderPKs.contains) == true
+            let locked = row.int("ZISPASSWORDPROTECTED") == 1
             let attachments = attachmentRows[pk] ?? []
-            let tags = Set(attachments.compactMap { item -> String? in
+            let tags = locked ? [] : Set(attachments.compactMap { item -> String? in
                 guard (item.string("ZTYPEUTI1", "ZTYPEUTI") ?? "").contains("hashtag") else { return nil }
                 guard let label = item.string("ZALTTEXT", "ZDISPLAYTEXT", "ZSTANDARDIZEDCONTENT", "ZTOKENCONTENTIDENTIFIER") else { return nil }
                 return label.hasPrefix("#") ? String(label.dropFirst()) : label
@@ -113,7 +157,19 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
                                      latestVersionSyncedToCloud: cloud?.latestVersionSyncedToCloud,
                                      isInCloud: cloud?.isInCloud)
             if sync.needsInitialFetch == true { placeholders.insert(uuid.lowercased()) }
-            summaries.append(NoteSummary(id: NoteID(uuid: uuid, coreDataID: coreDataID, shortID: "n\(pk)"), title: row.string("ZTITLE1", "ZTITLE2", "ZTITLE") ?? "", snippet: row.string("ZSNIPPET", "ZWIDGETSNIPPET") ?? "", folderID: folder?.id, folderPath: folder?.path ?? [], accountID: folder?.accountID.isEmpty == false ? folder!.accountID : account(row), created: row.date("ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE"), modified: row.date("ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"), isPinned: row.int("ZISPINNED") == 1, isLocked: row.int("ZISPASSWORDPROTECTED") == 1, isDeleted: deleted, hasChecklist: row.int("ZHASCHECKLIST") == 1, attachmentCount: attachments.filter { !(($0.string("ZTYPEUTI1", "ZTYPEUTI") ?? "").contains("inlinetextattachment")) }.count, tags: tags, hasChecklistInProgress: flag("ZHASCHECKLISTINPROGRESS"), lastOpened: row.date("ZLASTOPENEDDATE"), displayOrder: nil, isShared: shared, participants: participantList, syncState: sync, isSystemPaper: flag("ZISSYSTEMPAPER")))
+            summaries.append(NoteSummary(
+                id: NoteID(uuid: uuid, coreDataID: coreDataID, shortID: "n\(pk)"),
+                title: row.string("ZTITLE1", "ZTITLE2", "ZTITLE") ?? "",
+                snippet: locked ? "" : row.string("ZSNIPPET", "ZWIDGETSNIPPET") ?? "",
+                folderID: folder?.id, folderPath: folder?.path ?? [],
+                accountID: folder?.accountID.isEmpty == false ? folder!.accountID : account(row),
+                created: row.date("ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE"),
+                modified: row.date("ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"),
+                isPinned: row.int("ZISPINNED") == 1, isLocked: locked, isDeleted: deleted,
+                hasChecklist: !locked && row.int("ZHASCHECKLIST") == 1,
+                attachmentCount: attachments.filter { !(($0.string("ZTYPEUTI1", "ZTYPEUTI") ?? "").contains("inlinetextattachment")) }.count,
+                tags: tags, hasChecklistInProgress: locked ? nil : flag("ZHASCHECKLISTINPROGRESS"), lastOpened: row.date("ZLASTOPENEDDATE"),
+                displayOrder: nil, isShared: shared, participants: participantList, syncState: sync, isSystemPaper: flag("ZISSYSTEMPAPER")))
             pks[uuid.lowercased()] = pk
             if !deleted, !placeholders.contains(uuid.lowercased()), let folderPK { folderByPK[folderPK]?.noteCount += 1 }
             else if folder?.isRecentlyDeleted == true, row.int("ZMARKEDFORDELETION") != 1, let folderPK { folderByPK[folderPK]?.noteCount += 1 }
@@ -121,10 +177,15 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         self.placeholderCount = placeholders.count
         self.placeholderIDs = placeholders
         self.summaries = summaries.sorted {
-            if $0.modified != $1.modified { return ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }
-            return $0.id.uuid < $1.id.uuid
+            Self.compareDate($0.modified, $1.modified, newestFirst: true, lhsID: $0.id.uuid, rhsID: $1.id.uuid)
         }
         self.notePKs = pks
+        var offsets: [Int64: Int] = [:]
+        for (i, summary) in self.summaries.enumerated() {
+            let id = summary.id.uuid.lowercased()
+            if let pk = pks[id], !placeholders.contains(id) { offsets[pk] = i }
+        }
+        self.summaryOffsets = offsets
         self.noteRows = noteRows
         self.folderList = folderByPK.values.sorted { $0.path.joined(separator: " > ").localizedStandardCompare($1.path.joined(separator: " > ")) == .orderedAscending }
     }
@@ -144,12 +205,13 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
 
     public func scanMarkupPayloads(_ ref: String) throws -> [String: Data] {
         let summary = try summary(ref)
+        guard !summary.isLocked else { throw NotesError("note_locked", "The note is locked.") }
         guard let notePK = notePKs[summary.id.uuid.lowercased()] else {
             throw NotesError("note_not_found", "No note matches the reference.")
         }
         var result: [String: Data] = [:]
         for row in attachmentRows[notePK] ?? [] {
-            guard let data = row.data("ZMARKUPMODELDATA"), !data.isEmpty else { continue }
+            guard let data = try library.payloads.materialize(row).data("ZMARKUPMODELDATA"), !data.isEmpty else { continue }
             guard let id = row.string("ZIDENTIFIER"), !id.isEmpty else {
                 throw NotesError("scan_markup_unavailable", "A scan markup model has no page identifier.")
             }
@@ -218,6 +280,10 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         let tag = query.tag.map { $0.hasPrefix("#") ? String($0.dropFirst()) : $0 }
         var result: [NoteSummary] = []
         for summary in summaries {
+            if let after = query.afterModified {
+                let timestamp = summary.modified?.timeIntervalSinceReferenceDate ?? -Double.greatestFiniteMagnitude
+                if timestamp > after.referenceSeconds || (timestamp == after.referenceSeconds && summary.id.uuid <= after.id) { continue }
+            }
             if !includePlaceholders && placeholderIDs.contains(summary.id.uuid.lowercased()) { continue }
             if !query.includeDeleted && summary.isDeleted { continue }
             if query.pinnedOnly && !summary.isPinned { continue }
@@ -225,7 +291,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             if let ids = folderIDs, !ids.contains(summary.folderID ?? "") { continue }
             if let tag, !summary.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) { continue }
             if !query.attachmentKinds.isEmpty {
-                let kinds = try Set(attachments(summary.id.uuid).map(\.kind))
+                let kinds = try Set(attachments(for: summary).map(\.kind))
                 if !query.attachmentKinds.allSatisfy({ kind in
                     kind == "checklist" ? summary.hasChecklist : kinds.contains(kind) || (kind == "link" && kinds.contains("note-link"))
                 }) { continue }
@@ -235,31 +301,29 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             if let text = query.text, !text.isEmpty {
                 func matches(_ value: String) -> Bool { value.range(of: text, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
                 if !matches(summary.title) && !matches(summary.snippet) {
-                    guard !summary.isLocked, let pk = notePKs[summary.id.uuid.lowercased()], library.bodies[pk] != nil else { continue }
-                    let note = try self.note(summary.id.uuid)
+                    guard !summary.isLocked, let pk = notePKs[summary.id.uuid.lowercased()], library.bodyRows[pk] != nil else { continue }
+                    let note = try self.note(for: summary)
                     let searchable = note.document?.plainText(attachments: note.attachments) ?? ""
                     if !matches(searchable) && !note.attachments.contains(where: { matches($0.searchableText) }) { continue }
                 }
             }
             result.append(summary)
+            if result.count == query.limit { break }
         }
-        result.sort {
-            if $0.modified != $1.modified { return ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }
-            return $0.id.uuid < $1.id.uuid
-        }
-        return Array(result.prefix(query.limit ?? result.count))
+        return result
     }
 
     public func editorSearch(_ query: EditorSearchQuery) throws -> [EditorSearchMatch] {
         try notes(.init()).compactMap { summary in
             query.match(summary, body: {
-                guard let pk = notePKs[summary.id.uuid.lowercased()], let data = library.bodies[pk] else { return nil }
+                guard !summary.isLocked, let pk = notePKs[summary.id.uuid.lowercased()], let data = try? body(pk) else { return nil }
                 return try? NotesDecoder.plainText(data)
             })
         }
     }
 
     public func notes(_ query: NoteQuery, sort: NoteSort) throws -> [NoteSummary] {
+        if sort == .modified { return try notes(query) }
         var unbounded = query
         let limit = unbounded.limit
         unbounded.limit = nil
@@ -267,8 +331,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         if result.isEmpty { return [] }
 
         switch sort {
-        case .modified:
-            result.sort { Self.compareDate($0.modified, $1.modified, newestFirst: true, lhsID: $0.id.uuid, rhsID: $1.id.uuid) }
+        case .modified: break
         case .created:
             result.sort { Self.compareDate($0.created, $1.created, newestFirst: true, lhsID: $0.id.uuid, rhsID: $1.id.uuid) }
         case .opened:
@@ -397,11 +460,19 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         return ascending ? order == .orderedAscending : order == .orderedDescending
     }
     public func summary(_ ref: String) throws -> NoteSummary { try resolve(ref) }
+    private func body(_ pk: Int64) throws -> Data? { try library.payloads.body(library.bodyRows[pk]?.int("Z_PK")) }
     public func note(_ ref: String) throws -> Note {
-        let summary = try resolve(ref)
+        try note(for: resolve(ref))
+    }
+    public func note(for candidate: NoteSummary) throws -> Note {
+        // Use the snapshot's own lock state, even for a stale or modified candidate.
+        guard let pk = notePKs[candidate.id.uuid.lowercased()], let offset = summaryOffsets[pk] else {
+            throw NotesError("note_not_found", "No note matches the reference.")
+        }
+        let summary = summaries[offset]
         // Do not read or decode encrypted payloads, including attachments.
         if summary.isLocked { return Note(summary: summary, document: nil, attachments: []) }
-        guard let pk = notePKs[summary.id.uuid.lowercased()], let data = library.bodies[pk], !data.isEmpty else {
+        guard let data = try body(pk), !data.isEmpty else {
             throw NotesError("body_unavailable", "The note body is not downloaded in this snapshot.", hint: "run notescli fetch")
         }
         return try decodedNote(summary: summary, notePK: pk, data: data, includeAttachments: true)
@@ -430,19 +501,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
                   attachmentEntities.contains(row.int("Z_ENT") ?? -1) else { continue }
             rowsByPK[pk] = row
         }
-        var foundChild = true
-        while foundChild {
-            foundChild = false
-            let known = Set(rowsByPK.keys)
-            for row in library.objects.values where row.int("ZMARKEDFORDELETION") != 1 {
-                guard let pk = row.int("Z_PK"), rowsByPK[pk] == nil,
-                      attachmentEntities.contains(row.int("Z_ENT") ?? -1),
-                      let parent = row.int("ZPARENTATTACHMENT", "ZPARENTATTACHMENT1"),
-                      known.contains(parent) else { continue }
-                rowsByPK[pk] = row
-                foundChild = true
-            }
-        }
+        addDescendants(to: &rowsByPK)
         let rows = Array(rowsByPK.values)
         guard !rows.isEmpty else { try body(note); return }
         let scope = try LockedAttachmentExtractionScope()
@@ -454,7 +513,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         var extractedByPK: [Int64: LockedAttachmentResult] = [:]
         for row in rows {
             guard let pk = row.int("Z_PK") else { continue }
-            extractedByPK[pk] = try extractor.extract(row)
+            extractedByPK[pk] = try extractor.extract(library.payloads.materialize(row))
         }
         func build(_ pk: Int64, visited: Set<Int64>) -> Attachment? {
             guard !visited.contains(pk), let extracted = extractedByPK[pk] else { return nil }
@@ -486,7 +545,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         -> (summary: NoteSummary, notePK: Int64, data: Data, mainKey: Data?) {
         let summary = try resolve(ref)
         guard summary.isLocked else { throw NotesError("note_not_locked", "The note is not locked.") }
-        guard let pk = notePKs[summary.id.uuid.lowercased()], let encrypted = library.bodies[pk], !encrypted.isEmpty else {
+        guard let pk = notePKs[summary.id.uuid.lowercased()], let encrypted = try body(pk), !encrypted.isEmpty else {
             throw NotesError("cloud_pending", "The locked note body is not downloaded on this Mac.", hint: "Open it in Notes, wait for it to download, then retry.")
         }
         let noteRow = noteRows[pk]
@@ -510,7 +569,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         var document: NoteDocument
         do { document = try NotesDecoder.decode(data) }
         catch let error as DecodeError { throw NotesError("decode_\(error.rawValue)", "Cannot decode the note body.") }
-        if let outlineData = noteRows[pk]?.data("ZOUTLINESTATEDATA"), !outlineData.isEmpty {
+        if let source = noteRows[pk], let outlineData = try library.payloads.materialize(source).data("ZOUTLINESTATEDATA"), !outlineData.isEmpty {
             do { document.applyCollapsedParagraphIDs(try NotesOutlineDecoder.decode(outlineData)) }
             catch let error as DecodeError { throw NotesError("outline_\(error.rawValue)", "Cannot decode the note outline state.") }
         }
@@ -523,7 +582,9 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             if let row = objectsByID[ref.id.lowercased()] { rows.append(row) }
         }
         var attachments: [Attachment] = [], seen: Set<String> = []
-        for row in rows {
+        var prepared: [Int64: (StoreRow, Attachment)] = [:]
+        for source in rows {
+            let row = try library.payloads.materialize(source)
             guard let id = row.string("ZIDENTIFIER"), seen.insert(id).inserted else { continue }
             var attachment = makeAttachment(row, accountID: summary.accountID)
             if attachment.typeUTI == "com.apple.notes.table", let tableData = row.data("ZMERGEABLEDATA1", "ZMERGEABLEDATA") {
@@ -539,6 +600,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
                     document.tables?[id] = cells.map { $0.map { $0.document.plainText() } }
                 } catch let error as DecodeError { throw NotesError("table_\(error.rawValue)", "Cannot decode an embedded table.") }
             }
+            if let key = row.int("Z_PK") { prepared[key] = (row, attachment) }
             attachments.append(attachment)
         }
         func hydrate(_ original: InlineRef) -> InlineRef {
@@ -573,7 +635,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             }
             document.tableCells = tables
         }
-        let deep = try self.attachments(summary.id.uuid)
+        let deep = try self.attachments(for: summary, prepared: prepared)
         func attachmentIDs(_ values: [Attachment]) -> Set<String> {
             values.reduce(into: Set<String>()) { result, attachment in
                 result.insert(attachment.id)
@@ -586,16 +648,65 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
     }
 
     private func resolve(_ ref: String) throws -> NoteSummary {
-        let visible = summaries.filter { !placeholderIDs.contains($0.id.uuid.lowercased()) }
-        return try NoteReference.resolve(ref, identifiers: { value in
-            visible.filter {
-                $0.id.uuid.caseInsensitiveCompare(value) == .orderedSame ||
-                $0.id.coreDataID?.caseInsensitiveCompare(value) == .orderedSame ||
-                $0.id.shortID?.caseInsensitiveCompare(value) == .orderedSame
+        try references.resolve(ref, in: summaries, excluding: placeholderIDs)
+    }
+
+    // Only build the lookup tables for commands that actually resolve references.
+    private final class ReferenceIndex: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: [String: [Int]] = [:], titles: [String: [Int]] = [:]
+        private var numbers: [Int: [Int]] = [:]
+        func resolve(_ ref: String, in notes: [NoteSummary], excluding hidden: Set<String>) throws -> NoteSummary {
+            try lock.withLock {
+                if ids.isEmpty {
+                    for (offset, note) in notes.enumerated() where !hidden.contains(note.id.uuid.lowercased()) {
+                        for id in [note.id.uuid, note.id.coreDataID, note.id.shortID].compactMap({ $0 }) {
+                            ids[id.lowercased(), default: []].append(offset)
+                        }
+                        if let number = note.number { numbers[number, default: []].append(offset) }
+                        if !note.isDeleted { titles[note.title, default: []].append(offset) }
+                    }
+                }
+                func matches(_ offsets: [Int]?) -> [NoteSummary] { (offsets ?? []).map { notes[$0] } }
+                return try NoteReference.resolve(ref, identifiers: { matches(ids[$0.lowercased()]) },
+                    number: { matches(numbers[$0]) }, title: { matches(titles[$0]) }, key: \.id.uuid,
+                    describe: { NoteReference.describe(number: $0.number, uuid: $0.id.uuid, title: $0.title) })
             }
-        }, number: { number in visible.filter { $0.number == number } },
-        title: { title in visible.filter { $0.title == title && !$0.isDeleted } },
-        key: \.id.uuid, describe: { NoteReference.describe(number: $0.number, uuid: $0.id.uuid, title: $0.title) })
+        }
+    }
+
+    private func addDescendants(to rows: inout [Int64: StoreRow]) {
+        var pending = Array(rows.keys)
+        while let parent = pending.popLast() {
+            for row in children[parent] ?? [] {
+                guard let key = row.int("Z_PK"), rows[key] == nil else { continue }
+                rows[key] = row
+                pending.append(key)
+            }
+        }
+    }
+
+    public func indexRevision() -> String { library.revision }
+    public func indexSnapshot() -> any IndexSnapshot { self }
+    public func indexDetails(_ summary: NoteSummary) -> String {
+        guard let pk = notePKs[summary.id.uuid.lowercased()] else { return "" }
+        let body = library.bodyRows[pk]
+        var parts = [String(body?.int("Z_PK") ?? -1), String(body?.int("Z_OPT") ?? -1)]
+        if let roots = attachmentRows[pk] {
+            var rows = Dictionary(uniqueKeysWithValues: roots.compactMap { row in row.int("Z_PK").map { ($0, row) } })
+            addDescendants(to: &rows)
+            for key in rows.keys.sorted() {
+                guard let row = rows[key] else { continue }
+                let media = row.int("ZMEDIA").flatMap { library.objects[$0] }
+                let versions = [key, row.int("Z_OPT"), row.int("ZOCRSUMMARYVERSION"),
+                                row.int("ZIMAGECLASSIFICATIONSUMMARYVERSION"), media?.int("Z_OPT")]
+                parts.append(versions.map { String($0 ?? -1) }.joined(separator: ":"))
+                parts.append(String(row.double("ZMODIFICATIONDATE1", "ZMODIFICATIONDATE") ?? 0))
+                parts.append(row.string("ZGENERATION1", "ZGENERATION") ?? "")
+                parts.append(media?.string("ZGENERATION1", "ZGENERATION") ?? "")
+            }
+        }
+        return parts.joined(separator: "/")
     }
     public func tags() throws -> [String: Int] {
         var counts: [String: Int] = [:]
@@ -604,23 +715,18 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
     }
 
     public func attachments(_ ref: String) throws -> [Attachment] {
-        let summary = try resolve(ref)
+        try attachments(for: resolve(ref))
+    }
+    private func attachments(for summary: NoteSummary, prepared: [Int64: (StoreRow, Attachment)] = [:]) throws -> [Attachment] {
         guard !summary.isLocked, let pk = notePKs[summary.id.uuid.lowercased()] else { return [] }
-        let attachmentEntities = (library.entities["ICAttachment"] ?? []).union(library.entities["ICInlineAttachment"] ?? [])
+        guard attachmentRows[pk] != nil else { return [] }
         var rowsByPK = Dictionary(uniqueKeysWithValues: (attachmentRows[pk] ?? []).compactMap { row in
             row.int("Z_PK").map { ($0, row) }
         })
-        var changed = true
-        while changed {
-            changed = false
-            let known = Set(rowsByPK.keys)
-            for row in library.objects.values where row.int("ZMARKEDFORDELETION") != 1 {
-                guard let rowPK = row.int("Z_PK"), rowsByPK[rowPK] == nil,
-                      attachmentEntities.contains(row.int("Z_ENT") ?? -1),
-                      let parent = row.int("ZPARENTATTACHMENT", "ZPARENTATTACHMENT1"), known.contains(parent) else { continue }
-                rowsByPK[rowPK] = row
-                changed = true
-            }
+        addDescendants(to: &rowsByPK)
+        rowsByPK = try rowsByPK.mapValues { row in
+            if let key = row.int("Z_PK"), let cached = prepared[key] { return cached.0 }
+            return try library.payloads.materialize(row)
         }
         let rootPKs = rowsByPK.compactMap { key, row -> Int64? in
             guard let parent = row.int("ZPARENTATTACHMENT", "ZPARENTATTACHMENT1") else { return key }
@@ -628,11 +734,11 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
         }
         func build(_ parentPK: Int64, visited: Set<Int64>) -> Attachment? {
             guard !visited.contains(parentPK), let row = rowsByPK[parentPK] else { return nil }
-            var parent = makeAttachment(row, accountID: summary.accountID)
-            let childRows = rowsByPK.values.filter { $0.int("ZPARENTATTACHMENT", "ZPARENTATTACHMENT1") == parentPK }
+            var parent = prepared[parentPK]?.1 ?? makeAttachment(row, accountID: summary.accountID)
+            let childRows = children[parentPK] ?? []
             guard !childRows.isEmpty else { return parent }
             let childIDs = childRows.compactMap { $0.string("ZIDENTIFIER") }
-            let mergeable = noteRows[parentPK]?.data("ZMERGEABLEDATA1", "ZMERGEABLEDATA") ?? library.objects[parentPK]?.data("ZMERGEABLEDATA1", "ZMERGEABLEDATA")
+            let mergeable = row.data("ZMERGEABLEDATA1", "ZMERGEABLEDATA")
             // A recording lists its audio fragments in order; transcript fragment indices follow that order.
             let recordingData = parent.typeUTI.contains("audio") ? row.data("ZMERGEABLEDATA1", "ZMERGEABLEDATA") : nil
             let decodedRecording = recordingData.flatMap { try? NotesRecordingDecoder.decode($0) }
@@ -672,7 +778,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
     public func rawNote(_ ref: String) throws -> RawProtobufMessage {
         let summary = try resolve(ref)
         if summary.isLocked { throw NotesError("note_locked", "The note is locked.") }
-        guard let pk = notePKs[summary.id.uuid.lowercased()], let data = library.bodies[pk], !data.isEmpty else {
+        guard let pk = notePKs[summary.id.uuid.lowercased()], let data = try body(pk), !data.isEmpty else {
             throw NotesError("body_unavailable", "The note body is not downloaded in this snapshot.", hint: "run notescli fetch")
         }
         do { return try ProtobufMessage(NotesInflate.decompressIfNeeded(data)).raw }
@@ -706,8 +812,8 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
             if evaluate, let rule, unsupported.isEmpty {
                 ids = summaries.filter { summary in
                     guard !placeholderIDs.contains(summary.id.uuid.lowercased()) else { return false }
-                    let attachments = (try? self.attachments(summary.id.uuid)) ?? []
-                    let document = (try? self.note(summary.id.uuid))?.document
+                    let attachments = (try? self.attachments(for: summary)) ?? []
+                    let document = (try? self.note(for: summary))?.document
                     return Self.matches(SmartNote(summary: summary, attachments: attachments, document: document), rule: rule, now: now)
                 }.map { $0.id.uuid }
             } else { ids = nil }
@@ -718,7 +824,7 @@ public final class SQLiteNotesStore: NotesReading, Sendable {
     public func attachmentKindCounts() throws -> [String: Int] {
         var counts: [String: Int] = [:]
         for summary in summaries where !summary.isLocked && !placeholderIDs.contains(summary.id.uuid.lowercased()) {
-            for attachment in try attachments(summary.id.uuid) { counts[attachment.kind, default: 0] += 1 }
+            for attachment in try attachments(for: summary) { counts[attachment.kind, default: 0] += 1 }
         }
         return counts
     }

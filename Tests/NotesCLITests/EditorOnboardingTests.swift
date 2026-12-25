@@ -1,7 +1,36 @@
+import NotesCore
 import XCTest
 @testable import notescli
 
 final class EditorOnboardingTests: XCTestCase {
+    func testOnlyExplicitSetupCanRevisitSavedDecisions() throws {
+        for choice in [EditorOnboarding.Choice.skipped, .enabled] {
+            XCTAssertFalse(EditorOnboarding.shouldOffer(choice: choice, isEnabled: { false }))
+            XCTAssertTrue(EditorOnboarding.shouldOffer(choice: choice, explicit: true, isEnabled: { false }))
+            XCTAssertFalse(EditorOnboarding.shouldOffer(choice: choice, explicit: true, isEnabled: { true }))
+        }
+        XCTAssertFalse(EditorOnboarding.shouldOffer(choice: .pending, isEnabled: { true }))
+        XCTAssertTrue(EditorOnboarding.shouldOffer(choice: .pending, isEnabled: { false }))
+        var saved: [EditorOnboarding.Choice] = []
+        XCTAssertEqual(try EditorOnboarding.apply(enable: false, choice: .pending, save: { saved.append($0) }, start: {
+            XCTFail("Skipping a pending editor must not start it"); return .running
+        }), .skipped)
+        XCTAssertEqual(saved, [.skipped])
+    }
+
+    func testConsentMustBeSavedBeforeStartupAndFailureAfterStartupReportsRunningState() {
+        struct SaveFailed: Error {}
+        var starts = 0
+        XCTAssertThrowsError(try EditorOnboarding.apply(enable: true, choice: nil, save: { _ in throw SaveFailed() },
+                                                        start: { starts += 1; return .running }))
+        XCTAssertEqual(starts, 0)
+        XCTAssertThrowsError(try EditorOnboarding.apply(enable: true, choice: .pending, save: { _ in throw SaveFailed() },
+                                                        start: { starts += 1; return .running })) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "editor_running_unrecorded")
+        }
+        XCTAssertEqual(starts, 1)
+    }
+
     func testDecliningDoesNotCheckAccessibilityOrStartEditor() throws {
         var saved: [EditorOnboarding.Choice] = []
         try EditorOnboarding.run(choice: nil, ask: { false }, save: { saved.append($0) }, isEnabled: { false },

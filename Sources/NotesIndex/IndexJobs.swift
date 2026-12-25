@@ -28,19 +28,19 @@ public enum NotesIndexJobs {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/NotesCLI/index-progress.json")
     }
 
-    public static func status() -> NotesIndexJobStatus {
+    public static func status(at progressURL: URL = progressURL) -> NotesIndexJobStatus {
         guard let data = try? Data(contentsOf: progressURL),
               var value = try? decoder.decode(NotesIndexJobStatus.self, from: data) else { return NotesIndexJobStatus(state: "idle") }
         if value.state == "running", let pid = value.pid, !isExpectedProcess(pid, executable: value.executablePath) {
             value.state = "failed"; value.finishedAt = Date(); value.errorCode = "process_exited"
-            try? write(value)
+            try? write(value, at: progressURL)
         }
         return value
     }
 
     @discardableResult
-    public static func start(executable: String, arguments: [String]) throws -> NotesIndexJobStatus {
-        let current = status()
+    public static func start(executable: String, arguments: [String], at progressURL: URL = progressURL) throws -> NotesIndexJobStatus {
+        let current = status(at: progressURL)
         if current.state == "running" { throw NotesError("index_job_running", "A background index job is already running.") }
         try FileManager.default.createDirectory(at: progressURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -52,29 +52,36 @@ public enum NotesIndexJobs {
         try process.run()
         let value = NotesIndexJobStatus(state: "running", pid: process.processIdentifier, startedAt: Date(),
                                         executablePath: executableURL.path)
-        try write(value); return value
+        try write(value, at: progressURL); return value
     }
 
-    public static func report(current: Int, total: Int) {
-        var value = status()
-        guard value.state == "running" else { return }
+    public static func report(current: Int, total: Int, at progressURL: URL = progressURL, worker: Int32? = nil) {
+        var value = status(at: progressURL)
+        guard value.state == "running", worker == nil || value.pid == worker else { return }
         value.current = current; value.total = total
-        try? write(value)
+        try? write(value, at: progressURL)
     }
 
-    public static func finish(error: Error? = nil) {
-        var value = status()
-        value.state = error == nil ? "completed" : "failed"; value.finishedAt = Date()
-        value.errorCode = (error as? NotesError)?.code ?? error.map { _ in "index_failed" }
-        try? write(value)
+    public static func finish(error: Error? = nil, at progressURL: URL = progressURL) {
+        var value = status(at: progressURL)
+        guard value.state == "running", value.pid == getpid() else { return }
+        value.finishedAt = Date()
+        // The worker can observe SIGTERM before cancel() writes its final status.
+        if error is CancellationError {
+            value.state = "cancelled"; value.errorCode = nil
+        } else {
+            value.state = error == nil ? "completed" : "failed"
+            value.errorCode = (error as? NotesError)?.code ?? error.map { _ in "index_failed" }
+        }
+        try? write(value, at: progressURL)
     }
 
     @discardableResult
-    public static func cancel() throws -> NotesIndexJobStatus {
-        var value = status()
+    public static func cancel(at progressURL: URL = progressURL) throws -> NotesIndexJobStatus {
+        var value = status(at: progressURL)
         guard value.state == "running", let pid = value.pid else { throw NotesError("index_job_not_running", "No background index job is running.") }
         guard kill(pid, SIGTERM) == 0 || errno == ESRCH else { throw NotesError("index_cancel_failed", "The background index job could not be cancelled.") }
-        value.state = "cancelled"; value.finishedAt = Date(); try write(value); return value
+        value.state = "cancelled"; value.finishedAt = Date(); try write(value, at: progressURL); return value
     }
 
     private static let encoder: JSONEncoder = { let value = JSONEncoder(); value.dateEncodingStrategy = .iso8601; value.outputFormatting = [.sortedKeys]; return value }()
@@ -88,7 +95,7 @@ public enum NotesIndexJobs {
         let running = URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self)).standardizedFileURL.resolvingSymlinksInPath().path
         return running == executable
     }
-    private static func write(_ value: NotesIndexJobStatus) throws {
+    private static func write(_ value: NotesIndexJobStatus, at progressURL: URL) throws {
         try FileManager.default.createDirectory(at: progressURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try encoder.encode(value).write(to: progressURL, options: .atomic)

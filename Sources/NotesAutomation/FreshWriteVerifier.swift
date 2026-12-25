@@ -52,26 +52,17 @@ public struct FreshWriteVerifier: Sendable {
             guard let ref = stableID?.isEmpty == false ? stableID : request.result.noteID?.coreDataID, !ref.isEmpty else {
                 return WriteVerificationResult(outcome: .unverified, mismatch: "write returned no note identity")
             }
-            let note = try reader.note(ref)
+            let note = try reader.note("id:" + ref)
             let mismatch = noteMismatch(request, note: note)
             return WriteVerificationResult(outcome: mismatch == nil ? .verified : .unverified, noteID: note.summary.id, mismatch: mismatch)
         case .createFolder, .renameFolder, .moveFolder:
-            let folders = try reader.folders(account: request.account)
             guard let path = request.expectedFolderPath else {
                 return WriteVerificationResult(outcome: .unverified, mismatch: "write returned no target folder path")
             }
             if let activeFolders {
-                let active = try activeFolders()
-                guard let folder = active.first(where: {
-                    ($0.id == request.result.folderID) || equalPath($0.path, path)
-                }) else {
-                    return WriteVerificationResult(outcome: .unverified, mismatch: "folder was not active at the expected path")
-                }
-                guard folders.contains(where: { equalPath($0.path, path) }) else {
-                    return WriteVerificationResult(outcome: .unverified, mismatch: "folder was not present in the fresh store snapshot")
-                }
-                return WriteVerificationResult(outcome: .verified, folderID: folder.id)
+                return try verifyActiveFolder(request, path: path, active: activeFolders(), reader: reader)
             }
+            let folders = try reader.folders(account: request.account)
             guard let folder = folders.first(where: { equalPath($0.path, path) }) else {
                 return WriteVerificationResult(outcome: .unverified, mismatch: "folder was not present at the expected path")
             }
@@ -89,6 +80,36 @@ public struct FreshWriteVerifier: Sendable {
             }
             return WriteVerificationResult(outcome: .verified)
         }
+    }
+
+    private func verifyActiveFolder(_ request: WriteVerificationRequest, path: [String], active: [ScriptingFolder],
+                                    reader: any NotesReading) throws -> WriteVerificationResult {
+        var candidates = active.filter {
+            equalPath($0.path, path) && (request.result.folderID == nil || $0.id == request.result.folderID)
+        }
+        var storeAccount = request.account
+        if let account = request.account, active.contains(where: { $0.accountID == account }) {
+            candidates.removeAll { $0.accountID != account }
+            // A scripting account ID need not be a store account ID. The folder's Core Data ID links the two.
+            storeAccount = try reader.accounts().first { $0.id == account }?.id
+        }
+        guard !candidates.isEmpty, request.account != nil || candidates.count == 1 else {
+            return WriteVerificationResult(outcome: .unverified, mismatch: "folder was missing or ambiguous at the expected path")
+        }
+        let stored = try reader.folders(account: storeAccount).filter { equalPath($0.path, path) }
+        let matches = try candidates.filter { folder in
+            try stored.contains { snapshot in
+                if let id = snapshot.coreDataID { return id == folder.id }
+                if snapshot.id == folder.id || (!snapshot.accountID.isEmpty && snapshot.accountID == folder.accountID) { return true }
+                // Readers without a shared identifier can use the path only in a single account.
+                guard stored.count == 1, active.allSatisfy({ $0.accountID == folder.accountID }) else { return false }
+                return try reader.accounts().count == 1
+            }
+        }
+        guard matches.count == 1, let folder = matches.first else {
+            return WriteVerificationResult(outcome: .unverified, mismatch: "folder did not uniquely match the fresh store snapshot")
+        }
+        return WriteVerificationResult(outcome: .verified, folderID: folder.id)
     }
 
     private func noteMismatch(_ request: WriteVerificationRequest, note: Note) -> String? {

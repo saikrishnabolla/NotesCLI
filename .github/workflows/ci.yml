@@ -10,11 +10,42 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
       - name: Show toolchain
         run: xcodebuild -version && swift --version
       - name: Build for macOS 14
         run: |
-          MACOSX_DEPLOYMENT_TARGET=14.0 swift build
+          MACOSX_DEPLOYMENT_TARGET=14.0 swift build --force-resolved-versions
           test "$(otool -l .build/debug/notescli | awk '/minos/{print $2; exit}')" = "14.0"
       - name: Test
-        run: swift test
+        run: scripts/test.sh
+      - name: Check installer launch modes with a stand-in command
+        run: python3 -B scripts/test-installer.py -v
+      - name: Check AI app settings in a temporary home
+        run: scripts/test-mcp-configs.sh .build/debug/notescli
+      - name: Check the workspace with fictional notes
+        run: |
+          node scripts/widget-test.mjs
+          node scripts/widget-integration.mjs .build/debug/notescli
+      - name: Test the comparison scripts offline
+        run: python3 -B scripts/compare_test.py -v
+      - name: Check synthetic reads and search
+        run: .build/debug/notescli benchmark --count 1000 --json
+
+  performance:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
+      - run: scripts/benchmark.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notescli-performance
+          path: .build/benchmarks/*.json

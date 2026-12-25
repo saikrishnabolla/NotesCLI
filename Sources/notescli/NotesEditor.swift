@@ -11,6 +11,8 @@ struct EditorCommand: ParsableCommand {
         discussion: "Runs until you press Control-C in Terminal. Formatting and typing controls require Accessibility access."
     )
 
+    @OptionGroup var options: GlobalOptions
+
     @Option(help: "Comma-separated controls, in display order.")
     var actions: String?
 
@@ -112,19 +114,28 @@ struct EditorCommand: ParsableCommand {
         return try store.load()
     }
 
-    func run() throws { try run(settingsStore: .local) }
+    func run() throws {
+        let store = try options.backendName == "fake"
+            ? EditorSettingsStore(url: options.stateRoot.appendingPathComponent("editor-settings.json")) : .local
+        try run(settingsStore: store)
+    }
 
     func run(settingsStore: EditorSettingsStore, updateCheck: () throws -> String? = EditorUpdates.checkFromCLI,
              accessibilityGuide: () throws -> Void = {
                  try ClipboardCopy.requireLocalSession()
-                 _ = PermissionGuide.showEditorAccessibility(interactive: isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1)
-             }) throws {
+                 try PermissionGuide.showEditorAccessibility(interactive: isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1)
+             }, environment: [String: String] = ProcessInfo.processInfo.environment,
+             runSession: (EditorCommand, EditorSettingsStore) throws -> Void = { try $0.runSession(settingsStore: $1) }) throws {
         guard [exportLogs, checkForUpdates, openAccessibility, saveSettings, showSettings, login != nil]
             .filter({ $0 }).count <= 1 else {
             throw ValidationError("Choose one editor setup or diagnostics option at a time.")
         }
         guard !hasEditorOptions || !(exportLogs || checkForUpdates || openAccessibility || showSettings || login != nil) else {
             throw ValidationError("Editor options can only be used when starting the editor or with --save-settings.")
+        }
+        let backend = options.backend ?? environment["NOTESCLI_BACKEND"] ?? "default"
+        guard backend == "default" || (backend == "fake" && (saveSettings || showSettings)) else {
+            throw NotesError("invalid_backend", "The editor requires the default Apple Notes backend.")
         }
         if exportLogs { try EditorDiagnostics.export(); return }
         if checkForUpdates {
@@ -138,6 +149,14 @@ struct EditorCommand: ParsableCommand {
         if openAccessibility { try accessibilityGuide(); return }
         if saveSettings { try settingsStore.save(invocationSettings); return }
         if showSettings { try Output.json(settingsStore.load()); return }
+        // Enabling login starts the editor immediately. Even a search-only editor can create notes from the palette.
+        if login == nil || login == .enable {
+            guard !options.readOnly else { throw NotesError("read_only", "The editor cannot start with --read-only.") }
+        }
+        try runSession(self, settingsStore)
+    }
+
+    private func runSession(settingsStore: EditorSettingsStore) throws {
         if let login { try login.run(settingsStore: settingsStore); return }
         try ClipboardCopy.requireLocalSession()
         try NotesCLIApplication.forwardEditorIfInstalled()
@@ -821,6 +840,12 @@ final class NotesEditorToolbar: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.refresh() }
         }
         refresh()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard NotesCLIApplication.isMainExecutable else { return true }
+        FinderSetup.open(replacingProcess: false)
+        return false
     }
 
     private func openPalette() {

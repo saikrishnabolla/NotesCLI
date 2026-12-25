@@ -261,6 +261,11 @@ public enum NoteRenderer {
         }
         return leading + result + trailing
     }
+    static func markdownTable(_ ref: InlineRef, in document: NoteDocument) -> String? {
+        guard document.tables?[ref.id]?.first != nil else { return nil }
+        return attachment(ref, document, nil, .markdown, preserveNativeAttachments: false)
+    }
+
     private static func attachment(_ ref: InlineRef, _ document: NoteDocument, _ a: Attachment?,
                                    _ format: Format, preserveNativeAttachments: Bool) -> String {
         if format == .markdown, preserveNativeAttachments {

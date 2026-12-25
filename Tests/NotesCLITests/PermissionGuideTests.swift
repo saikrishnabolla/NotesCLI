@@ -1,125 +1,101 @@
 import AppKit
-import Foundation
+import NotesCore
 import XCTest
 @testable import notescli
 
 final class PermissionGuideTests: XCTestCase {
     private let app = URL(fileURLWithPath: "/tmp/Example User/Applications/Notes CLI.app")
 
-    func testAcceptedDropAdvancesButCancelledDropDoesNot() {
-        XCTAssertEqual(PermissionStripStep.addApp.afterDrop([]), .addApp)
-        XCTAssertEqual(PermissionStripStep.addApp.afterDrop(.copy), .enableAccess)
-        XCTAssertEqual(PermissionStripStep.enableAccess.afterDrop([]), .enableAccess)
-    }
-
-    func testCompactGuideActionsAndInstructions() {
-        let app = self.app
+    func testTerminalSetupOnlyOpensForUnfinishedSteps() {
+        XCTAssertNil(SetupFlow.terminalIfNeeded(needsAccess: false, offerEditor: false))
         MainActor.assumeIsolated {
-            let view = PermissionStripContent(app: app)
-            var revealed: URL?
-            var dismissed = false
-            view.onReveal = { revealed = $0 }
-            view.onDismiss = { dismissed = true }
-            let buttons = view.subviews.compactMap { $0 as? NSButton }
-            let reveal = buttons.first { $0.title == "Show in Finder" }
-            let skip = buttons.first { $0.title == "Already added?" }
-            let dismiss = buttons.first { $0.accessibilityLabel() == "Dismiss" }
-            @MainActor func checkLayout() {
-                view.setFrameSize(view.preferredSize)
-                view.layoutSubtreeIfNeeded()
-                let labels = view.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
-                XCTAssertEqual(labels.map(\.stringValue), [view.step.instruction])
-                for label in labels {
-                    XCTAssertTrue(view.bounds.contains(label.frame))
-                    XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width, label.stringValue)
-                }
-                for button in [skip, reveal].compactMap({ $0 }).filter({ !$0.isHidden }) {
-                    XCTAssertTrue(view.bounds.contains(button.frame), button.title)
-                    XCTAssertGreaterThanOrEqual(button.frame.width, button.intrinsicContentSize.width, button.title)
-                    XCTAssertFalse(labels.contains { $0.frame.intersects(button.frame) }, button.title)
-                }
-                if let skip, let reveal, !skip.isHidden, !reveal.isHidden {
-                    XCTAssertLessThan(skip.frame.maxX, reveal.frame.minX)
-                    if let dismiss { XCTAssertLessThan(reveal.frame.maxX, dismiss.frame.minX) }
+            for needsAccess in [true, false] {
+                for editor in [false, true] {
+                    guard let flow = SetupFlow.terminalIfNeeded(needsAccess: needsAccess, offerEditor: editor) else { continue }
+                    let model = SetupModel(preview: true, flow: flow)
+                    XCTAssertEqual(model.page, needsAccess ? .access : .editor)
+                    XCTAssertEqual(model.steps.contains(.access), needsAccess)
+                    XCTAssertEqual(model.steps.contains(.editor), editor)
+                    XCTAssertEqual(model.notesVerified, !needsAccess)
+                    XCTAssertEqual(model.canSetUpEditor, !needsAccess && editor)
+                    XCTAssertFalse(model.steps.contains(.apps))
+                    XCTAssertTrue(model.apps.isEmpty)
+                    model.prepare()
+                    model.scan()
+                    model.back()
+                    model.reviewRemoval()
+                    model.confirmRemoval()
+                    model.confirmConnections()
+                    XCTAssertNil(model.busy)
+                    XCTAssertNil(model.alert)
+                    XCTAssertEqual(model.page, needsAccess ? .access : .editor)
                 }
             }
-
-            XCTAssertEqual(view.step, .addApp)
-            checkLayout()
-            reveal?.performClick(nil)
-            XCTAssertEqual(revealed, app)
-            XCTAssertEqual(view.step, .addApp)
-            skip?.performClick(nil)
-            XCTAssertEqual(view.step, .enableAccess)
-            XCTAssertEqual(reveal?.isHidden, true)
-            XCTAssertEqual(skip?.isHidden, true)
-            XCTAssertFalse(dismissed, "The next instruction is not a successful permission check")
-            checkLayout()
-            dismiss?.performClick(nil)
-            XCTAssertTrue(dismissed)
         }
     }
 
-    func testAccessibilityStripShowsPlusFallbackAndContinue() throws {
-        let app = self.app
+    func testUnverifiedOrUnavailableAccessNeverRecordsSuccess() throws {
+        let checks = SetupOperations(preview: false)
+        var recorded = 0
+        XCTAssertThrowsError(try checks.checkAccess(verify: { false }, probe: {
+            XCTFail("Never contact a replaced app"); return true
+        }, record: { recorded += 1 })) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "invalid_host_release")
+        }
+        XCTAssertFalse(try checks.checkAccess(verify: { true }, probe: { false }, record: { recorded += 1 }))
+        XCTAssertThrowsError(try checks.checkAccess(verify: { true }, probe: { nil }, record: { recorded += 1 })) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "host_probe_unavailable")
+        }
+        XCTAssertEqual(recorded, 0)
+        XCTAssertTrue(try checks.checkAccess(verify: { true }, probe: { true }, record: { recorded += 1 }))
+        XCTAssertEqual(recorded, 1)
+        XCTAssertTrue(try SetupOperations(preview: true).checkAccess(verify: {
+            XCTFail("A preview may not inspect an installation"); return false
+        }, probe: {
+            XCTFail("A preview may not contact the host"); return nil
+        }, record: { XCTFail("A preview may not write setup state") }))
+    }
+
+    func testAccessibilityOnlyAndReadOnlyNeverEnableTheEditor() throws {
         try MainActor.assumeIsolated {
-            let view = PermissionStripContent(app: app, mode: .accessibility)
-            let buttons = view.subviews.compactMap { $0 as? NSButton }
-            let label = try XCTUnwrap(view.subviews.compactMap { $0 as? NSTextField }.first)
-            let alreadyAdded = try XCTUnwrap(buttons.first { $0.title == "Already added?" })
-            let proceed = try XCTUnwrap(buttons.first { $0.title == "Continue" })
-            var continuations = 0
-            view.onContinue = { continuations += 1 }
-            XCTAssertTrue(label.stringValue.contains("or use +"))
-            XCTAssertFalse(proceed.isHidden)
-            view.setFrameSize(view.preferredSize)
-            view.layoutSubtreeIfNeeded()
-            for button in buttons where !button.isHidden && button.accessibilityLabel() != "Dismiss" {
-                let textWidth = (button.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
-                XCTAssertGreaterThanOrEqual(button.frame.width, textWidth + 24, button.title)
-                XCTAssertFalse(label.frame.intersects(button.frame), button.title)
+            let guide = SetupModel(preview: true, flow: .accessibility)
+            XCTAssertEqual(guide.steps, [.editor])
+            XCTAssertFalse(guide.notesVerified)
+            let restricted = SetupModel(preview: true, readOnly: true, flow: .terminal(needsAccess: true, offerEditor: true))
+            XCTAssertEqual(restricted.steps, [.access, .finish])
+            for model in [guide, restricted, SetupModel(preview: true, readOnly: true, previewPage: .editor)] {
+                XCTAssertFalse(model.canSetUpEditor)
+                model.setUpEditor(enable: true)
+                XCTAssertNil(model.busy)
+                XCTAssertFalse(model.editorEnabled)
+                XCTAssertNil(model.permissionApp)
+                model.openSettings()
+                model.returnedFromSettings()
+                if model.page == .access || model.needsAccessibility { XCTAssertNotNil(model.notice) }
+                else { XCTAssertNil(model.notice) }
+                XCTAssertNil(model.alert)
+                XCTAssertNil(model.busy)
             }
-            proceed.performClick(nil)
-            XCTAssertEqual(continuations, 1)
-            alreadyAdded.performClick(nil)
-            view.setFrameSize(view.preferredSize)
-            view.layoutSubtreeIfNeeded()
-            XCTAssertEqual(label.stringValue, "Turn on Notes CLI, then continue")
-            XCTAssertFalse(proceed.isHidden)
-            XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width)
-            XCTAssertGreaterThanOrEqual(proceed.frame.width, proceed.intrinsicContentSize.width)
-            XCTAssertFalse(label.frame.intersects(proceed.frame))
-            proceed.performClick(nil)
-            XCTAssertEqual(continuations, 2)
+            XCTAssertThrowsError(try restricted.operations.setUpEditor(enable: true, readOnly: true))
         }
     }
 
-    func testAccessibilityStripRendersInBothStates() throws {
-        let env = ProcessInfo.processInfo.environment
-        let output = env["NOTESCLI_STRIP_SCREENSHOT_DIR"]
-        let appURL = env["NOTESCLI_STRIP_SCREENSHOT_APP"].map { URL(fileURLWithPath: $0) } ?? app
-        try MainActor.assumeIsolated {
-            _ = NSApplication.shared
-            let view = PermissionStripContent(app: appURL, mode: .accessibility)
-            let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
-            window.appearance = NSAppearance(named: .darkAqua)
-            window.contentView = view
+    func testPermissionButtonsOpenOnlyTheirOwnSystemSettingsPane() {
+        var calls: [[String]] = []
+        XCTAssertTrue(PermissionGuide.openSettings(launch: { calls.append($0); return true }))
+        XCTAssertFalse(PermissionGuide.openSettings(accessibility: true, launch: { calls.append($0); return false }))
+        XCTAssertEqual(calls, [["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                               ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]])
+    }
 
-            @MainActor func capture(_ name: String) throws {
-                window.setContentSize(view.preferredSize)
-                view.setFrameSize(view.preferredSize)
-                view.layoutSubtreeIfNeeded()
-                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: bitmap)
-                let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-                if let output { try data.write(to: URL(fileURLWithPath: output).appendingPathComponent(name)) }
-            }
-
-            try capture("Accessibility-add.png")
-            let added = try XCTUnwrap(view.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Already added?" })
-            added.performClick(nil)
-            try capture("Accessibility-continue.png")
+    func testAccessibilityGuidanceVerifiesTheSameAppAsEditorLaunch() throws {
+        XCTAssertThrowsError(try PermissionGuide.usesEditorApp(at: app, supports: { _ in true }, verify: { _ in false })) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "invalid_host_signature")
         }
+        XCTAssertTrue(try PermissionGuide.usesEditorApp(at: app, supports: { _ in true }, verify: { $0 == self.app }))
+        XCTAssertFalse(try PermissionGuide.usesEditorApp(at: app, supports: { _ in false }, verify: { _ in
+            XCTFail("Source builds have no editor app"); return false
+        }))
     }
 
     func testOnlyLocalInteractiveCommandsShowPermissionGuide() {
@@ -134,6 +110,7 @@ final class PermissionGuideTests: XCTestCase {
         XCTAssertFalse(allowed(output: false))
         XCTAssertFalse(allowed(environment: ["SSH_CONNECTION": "remote"]))
         XCTAssertFalse(allowed(environment: ["SSH_TTY": "/dev/ttys001"]))
+        XCTAssertFalse(allowed(environment: ["SSH_CLIENT": "remote"]))
         XCTAssertFalse(allowed(environment: ["NOTESCLI_HOST_ACTIVE": "1"]))
     }
 

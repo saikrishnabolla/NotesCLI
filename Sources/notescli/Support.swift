@@ -14,10 +14,20 @@ struct GlobalOptions: ParsableArguments {
     @Option(help: "Backend: default or fake. Also accepts NOTESCLI_BACKEND.") var backend: String?
     @Option(help: "Write engine: native (default) or scripting. Also accepts NOTESCLI_ENGINE.")
     var engine: WriteEngine = .native
-    @Flag(help: "Refuse all writes.") var readOnly = false
+    @Flag(help: "Disable writes to Apple Notes. Local files such as exports can still be saved.") var readOnly = false
     @Flag(help: "Print JSON, including errors on stderr.") var json = false
     @Flag(help: "Suppress non-essential human output. Errors are still printed.") var quiet = false
+    var backendName: String { backend ?? ProcessInfo.processInfo.environment["NOTESCLI_BACKEND"] ?? "default" }
+    func requireDefaultBackend() throws {
+        guard backendName == "default" else {
+            throw NotesError("invalid_backend", "This command requires the default Apple Notes backend.")
+        }
+    }
     func backends(live: Bool = false) throws -> Backends { try Backends.make(backend, live: live) }
+    var mayReadDirectly: Bool {
+        backendName == "default" &&
+            ProcessInfo.processInfo.environment["NOTESCLI_DISABLE_DIRECT_READS"] != "1"
+    }
     var engineWasExplicitlySelected: Bool {
         if CommandLine.arguments.contains(where: { $0 == "--engine" || $0.hasPrefix("--engine=") }) { return true }
         return WriteEngine(rawValue: ProcessInfo.processInfo.environment["NOTESCLI_ENGINE"] ?? "") != nil
@@ -26,9 +36,9 @@ struct GlobalOptions: ParsableArguments {
         if CommandLine.arguments.contains(where: { $0 == "--engine" || $0.hasPrefix("--engine=") }) { return engine }
         return WriteEngine(rawValue: ProcessInfo.processInfo.environment["NOTESCLI_ENGINE"] ?? "") ?? engine
     }
-    func writable() throws -> Backends {
+    func writable(live: Bool = false) throws -> Backends {
         guard !readOnly else { throw NotesError("read_only", "Writing is disabled by --read-only.") }
-        return try backends()
+        return try backends(live: live)
     }
 }
 
@@ -233,8 +243,8 @@ enum FuzzySearch {
     static func search(_ query: String, reader: any NotesReading, folder: String?, limit: Int?) throws -> [NoteSummary] {
         let candidates = try reader.notes(NoteQuery(folder: folder))
         let scored: [(NoteSummary, Int)] = try candidates.map { summary in
-            let note = try reader.note(summary.id.uuid)
-            return (summary, score(query: query, title: summary.title, snippet: summary.snippet, body: note.document?.text ?? ""))
+            let body = summary.isLocked ? "" : try reader.note(summary.id.reference).document?.text ?? ""
+            return (summary, score(query: query, title: summary.title, snippet: summary.isLocked ? "" : summary.snippet, body: body))
         }
         let matching = scored.filter { $0.1 > 0 }
         let ranked = matching.sorted { a, b in

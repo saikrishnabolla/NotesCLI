@@ -544,7 +544,7 @@ public final class NotesReportWriter: @unchecked Sendable {
             guard created.write.writeResult.outcome == .verified else {
                 throw NotesError("report_not_verified", created.write.writeResult.message ?? "Native report creation was not verified.")
             }
-            let note = try SQLiteNotesStore(refresh: true).note(noteID)
+            let note = try SQLiteNotesStore(refresh: true).note("id:" + noteID)
             var requested = plan.requested
             requested.attachments += trailing.count
             let written = reportCounts(note)
@@ -555,7 +555,7 @@ public final class NotesReportWriter: @unchecked Sendable {
             }
             var replacedID: String?
             if let old = existing.first {
-                let deleted = try writer.deleteNote(old.summary.id.uuid, allowShared: request.allowShared)
+                let deleted = try writer.deleteNote(old.summary.id.reference, allowShared: request.allowShared)
                 switch ReportReplacementDecision(deleteOutcome: deleted.writeResult.outcome) {
                 case .complete:
                     replacedID = old.summary.id.uuid
@@ -580,7 +580,7 @@ public final class NotesReportWriter: @unchecked Sendable {
             )
         } catch {
             do {
-                let cleanup = try writer.deleteNote(noteID, allowShared: request.allowShared)
+                let cleanup = try writer.deleteNote("id:" + noteID, allowShared: request.allowShared)
                 guard cleanup.writeResult.outcome == .verified else {
                     throw NotesError("report_rollback_failed",
                                      "Report creation failed and the partial note could not be removed: \(error.localizedDescription)")
@@ -640,7 +640,7 @@ public final class NotesReportWriter: @unchecked Sendable {
         guard summaries.count <= 1 else {
             throw NotesError("ambiguous_report", "More than one note named \(title) already exists in the target folder.")
         }
-        return ReportTargetResolution(folder: folder, existing: try summaries.map { try reader.note($0.id.uuid) })
+        return ReportTargetResolution(folder: folder, existing: try summaries.map { try reader.note($0.id.reference) })
     }
 
     private func reportCounts(_ note: Note) -> ReportElementCounts {

@@ -15,6 +15,13 @@ final class CLITests: XCTestCase {
         let process = Process(); process.executableURL = binary; process.arguments = args; process.currentDirectoryURL = root
         var processEnvironment = ProcessInfo.processInfo.environment
         processEnvironment["NOTESCLI_CAPABILITY_HOST"] = "direct"
+        let sample = args.contains("fake") || args.contains("--backend=fake") || environment["NOTESCLI_BACKEND"] == "fake"
+        let scratch = try sample && environment["CFFIXED_USER_HOME"] == nil && environment["HOME"] == nil ? temporaryHome() : nil
+        defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
+        if let home = environment["CFFIXED_USER_HOME"] ?? environment["HOME"] ?? scratch?.path {
+            processEnvironment["HOME"] = home
+            processEnvironment["CFFIXED_USER_HOME"] = home
+        }
         process.environment = processEnvironment.merging(environment) { _, new in new }
         let stdout = Pipe(), stderr = Pipe(), stdin = Pipe()
         process.standardOutput = stdout; process.standardError = stderr; process.standardInput = stdin
@@ -46,6 +53,36 @@ final class CLITests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
+    func testShowAndShowManyReturnRevisionsAcceptedByWrites() throws {
+        let options = ["--backend", "fake", "--json"]
+        let shown = try run(["show", "id:welcome"] + options)
+        XCTAssertEqual(shown.0, 0, shown.2)
+        let note = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(shown.1.utf8)) as? [String: Any])
+        let revision = try XCTUnwrap(note["revision"] as? String)
+        XCTAssertEqual(revision, try NoteRevision.value(InMemoryNotes.sample().note("welcome")))
+        let formatted = try run(["show", "id:welcome", "--no-attachments", "--format", "json", "--backend", "fake"])
+        XCTAssertEqual(formatted.0, 0, formatted.2)
+        let filtered = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(formatted.1.utf8)) as? [String: Any])
+        XCTAssertEqual(filtered["revision"] as? String, revision)
+        XCTAssertEqual((filtered["attachments"] as? [Any])?.count, 0)
+        let many = try run(["show-many", "id:welcome", "id:shopping", "--no-attachments", "--format", "json", "--backend", "fake"])
+        XCTAssertEqual(many.0, 0, many.2)
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(many.1.utf8)) as? [[String: Any]])
+        XCTAssertEqual(rows.first?["revision"] as? String, revision)
+        let other = try XCTUnwrap(rows.last?["revision"] as? String)
+        XCTAssertNotEqual(other, revision)
+        let batch = try run(["show-many", "id:welcome", "id:shopping"] + options)
+        XCTAssertEqual(batch.0, 0, batch.2)
+        let batchNotes = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(batch.1.utf8)) as? [[String: Any]])
+        XCTAssertEqual(batchNotes.compactMap { $0["revision"] as? String }, [revision, other])
+        let edit = ["append", "id:welcome", "--body", "Reviewed text", "--dry-run"] + options + ["--expect-revision"]
+        let preview = try run(edit + [revision])
+        XCTAssertEqual(preview.0, 0, preview.2)
+        let stale = try run(edit + [other])
+        XCTAssertNotEqual(stale.0, 0)
+        XCTAssertTrue(stale.2.contains("stale_note"), stale.2)
+    }
+
     func testImportPreviewAndWriteRejectChangedSource() throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -65,7 +102,7 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(item["title"] as? String, "Import Preview Test")
         XCTAssertEqual(item["tableCount"] as? Int, 1)
         XCTAssertFalse((item["warnings"] as? [String] ?? []).isEmpty)
-        let support = home.appendingPathComponent("Library/Application Support/NotesCLI/journal.sqlite")
+        let support = home.appendingPathComponent(".notescli-fake/journal.sqlite")
         XCTAssertFalse(FileManager.default.fileExists(atPath: support.path))
         let write = try run(args + ["--expect-plan", token, "--", file.path], environment: environment)
         XCTAssertEqual(write.0, 0, write.2 + write.1)
@@ -101,7 +138,7 @@ final class CLITests: XCTestCase {
         let args = ["import", "--backend", "fake", "--json", "--folder", "fake-folder"]
         let write = try run(args + ["--", file.path], environment: environment)
         XCTAssertEqual(write.0, 0, write.2)
-        let journal = try WriteJournal(url: home.appendingPathComponent("Library/Application Support/NotesCLI/journal.sqlite"))
+        let journal = try WriteJournal(url: home.appendingPathComponent(".notescli-fake/journal.sqlite"))
         let operation = try XCTUnwrap(journal.list(operation: "importDocument").first)
         try journal.finish(operation.id, outcome: .unverified)
         let preview = try run(args + ["--dry-run", "--", file.path], environment: environment)
@@ -139,9 +176,12 @@ final class CLITests: XCTestCase {
                              environment: environment)
         XCTAssertEqual(append.0, 0, append.2)
 
-        let support = home.appendingPathComponent("Library/Application Support/NotesCLI")
+        let support = home.appendingPathComponent(".notescli-fake")
         let entry = try XCTUnwrap(WriteJournal(url: support.appendingPathComponent("journal.sqlite")).list(limit: 1).first)
         XCTAssertEqual(entry.operation, "appendToNote")
+        XCTAssertNotNil(entry.postRevision)
+        XCTAssertEqual(entry.stableDispatchIdentity, "welcome")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/Application Support/NotesCLI/journal.sqlite").path))
         let snapshotID = try XCTUnwrap(entry.snapshotID)
 
         let history = try run(["--backend", "fake", "--json", "history", "welcome"], environment: environment)
@@ -291,6 +331,61 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(environmentResult.0, 0, environmentResult.2)
     }
 
+    func testSampleIndexAndSavedSearchesStayInTemporaryHome() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "NOTESCLI_BACKEND": "fake"]
+        let doctor = try run(["doctor"], environment: environment)
+        XCTAssertTrue(doctor.1.contains("Sample library ready"), doctor.2)
+        let index = try run(["index", "--json"], environment: environment)
+        XCTAssertEqual(index.0, 0, index.2)
+        let file = home.appendingPathComponent(".notescli-fake/index.sqlite")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let search = try run(["search", "words:>=1", "--save-as", "All", "--group-by", "folder", "--json"], environment: environment)
+        XCTAssertEqual(search.0, 0, search.2)
+        let result = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(search.1.utf8)) as? [String: Any])
+        XCTAssertEqual((result["groups"] as? [String: Int])?["Notes"], 2)
+        XCTAssertTrue(try run(["search", "--saved", "All", "--json"], environment: environment).1.contains("welcome"))
+        XCTAssertNotEqual(try run(["search", "--forget", "All", "--read-only"], environment: environment).0, 0)
+        XCTAssertTrue(try run(["search", "--list-saved"], environment: environment).1.contains("All"))
+        XCTAssertEqual(try run(["search", "--forget", "All"], environment: environment).0, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/Caches/NotesCLI/index.sqlite").path))
+    }
+
+    func testInstalledModeSurvivesStatusAndSkipsAnEditedConfiguration() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let env = ["HOME": home.path, "CFFIXED_USER_HOME": home.path]
+        let result = try run(["mcp", "install", "--client", "codex", "--mode", "essential", "--read-only"], environment: env)
+        XCTAssertEqual(result.0, 0, result.2)
+        let path = home.appendingPathComponent(".codex/config.toml")
+        let content = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(content.contains(#"["mcp", "--read-only", "--mode", "essential"]"#), content)
+        let status = try run(["mcp", "status", "--client", "codex", "--json"], environment: env)
+        let list = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(status.1.utf8)) as? [[String: Any]])
+        XCTAssertEqual(list.first?["read_only"] as? Bool, true); XCTAssertEqual(list.first?["mode"] as? String, "essential")
+        let edited = content + "enabled = false\n"
+        try edited.write(to: path, atomically: true, encoding: .utf8)
+        let again = try run(["mcp", "install", "--client", "codex", "--mode", "standard"], environment: env)
+        XCTAssertTrue(again.1.contains("skipped"), again.2)
+        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), edited)
+    }
+
+    func testSampleModeCannotInstallALiveConnection() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        for backend in ["fake", "unknown"] {
+            for explicit in [true, false] {
+                let prefix = explicit ? ["--backend", backend] : []
+                let env = ["HOME": home.path, "NOTESCLI_BACKEND": explicit ? "default" : backend]
+                let result = try run(prefix + ["mcp", "install", "--client", "codex", "--json"], environment: env)
+                XCTAssertEqual(result.0, 2, result.2)
+                XCTAssertTrue(result.2.contains("invalid_backend"), result.2)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".codex/config.toml").path))
+            }
+        }
+    }
+
     func testDoctorAgentReadinessHasStableAccessContract() throws {
         let result = try run(["--backend", "fake", "doctor", "--for-agent", "--json"])
         XCTAssertEqual(result.0, 0, result.2)
@@ -307,9 +402,53 @@ final class CLITests: XCTestCase {
         XCTAssertTrue(access.keys.contains("capabilityHost"))
         for name in ["fullDiskAccess", "notesAutomation", "speechRecognition", "camera"] {
             let permission = try XCTUnwrap(permissions[name] as? [String: Any])
-            XCTAssertNotNil(permission["status"] as? String)
-            XCTAssertNotNil(permission["required"] as? Bool)
+            XCTAssertEqual(permission["status"] as? String, "not checked")
+            XCTAssertEqual(permission["required"] as? Bool, false)
         }
+    }
+
+    func testUnknownBackendCannotAccessLocalState() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let env = ["HOME": home.path, "NOTESCLI_BACKEND": "unknown"]
+        for command in [["search", "--list-saved"], ["search", "--forget", "Receipts"], ["index", "--status"],
+                        ["index", "--cancel"], ["index", "--background"], ["journal", "list"], ["anchor", "list"], ["anchor", "prune"]] {
+            let result = try run(command + ["--json"], environment: env)
+            XCTAssertEqual(result.0, 2, "\(command): \(result.2)")
+            XCTAssertTrue(result.2.contains("invalid_backend"), result.2)
+        }
+        for path in [".notescli-fake", "Library/Caches/NotesCLI", "Library/Application Support/NotesCLI"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(path).path))
+        }
+    }
+
+    func testSampleSetupDoesNotReadOrChangeLiveConfiguration() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let env = ["HOME": home.path, "NOTESCLI_BACKEND": "fake"]
+        let support = home.appendingPathComponent("Library/Application Support/NotesCLI")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let state = support.appendingPathComponent("onboarding.json")
+        let sentinel = Data("keep this file".utf8)
+        try sentinel.write(to: state)
+        let setup = try run(["setup", "--json"], environment: env)
+        XCTAssertEqual(setup.0, 0, setup.2)
+        XCTAssertEqual(try Data(contentsOf: state), sentinel)
+        let editor = try run(["editor", "--save-settings", "--no-typing-shortcuts"], environment: env)
+        XCTAssertEqual(editor.0, 0, editor.2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent(".notescli-fake/editor-settings.json").path))
+        let doctor = try run(["doctor", "--json"], environment: env)
+        XCTAssertEqual(doctor.0, 0, doctor.2)
+        XCTAssertFalse(doctor.1.contains("NoteStore.sqlite"))
+        XCTAssertTrue(doctor.1.contains("not checked"))
+        for command in [["uninstall", "--dry-run"], ["mcp", "uninstall", "--client", "codex"], ["mcp", "status"],
+                        ["mcp", "token", "show"], ["mcp", "token", "rotate"], ["mcp", "serve", "--http"],
+                        ["doctor", "--native"], ["engine", "doctor"], ["native-doctor"], ["host", "status"]] {
+            let result = try run(command + ["--json"], environment: env)
+            XCTAssertEqual(result.0, 2, "\(command): \(result.2)")
+            XCTAssertTrue(result.2.contains("invalid_backend"), result.2)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: support.path), ["onboarding.json"])
     }
 
     func testMCPStatusHasStableJSON() throws {
@@ -330,6 +469,12 @@ final class CLITests: XCTestCase {
         }
         let tailscale = try XCTUnwrap(reports.first { $0["client"] as? String == "tailscale" })
         XCTAssertNotNil(tailscale["read_only"] as? Bool)
+        let display = try run(["mcp", "status", "--client", "tailscale"], environment: [
+            "HOME": home.path, "CFFIXED_USER_HOME": home.path,
+        ])
+        XCTAssertEqual(display.0, 0, display.2)
+        XCTAssertTrue(display.1.contains("not ready"), display.1)
+        XCTAssertFalse(display.1.contains("read and write"), display.1)
     }
 
     func testOnboardCheckOnlyIsIdempotentAndDoesNotWriteState() throws {
@@ -376,7 +521,7 @@ final class CLITests: XCTestCase {
                              environment: ["HOME": home.path, "CFFIXED_USER_HOME": home.path])
         XCTAssertEqual(result.0, 0, result.2)
         XCTAssertEqual(result.1.trimmingCharacters(in: .whitespacesAndNewlines),
-                       "Notes CLI is ready. Try 'notescli list'.")
+                       "Sample library ready. Try 'notescli list --backend fake'.")
     }
 
     func testFakeOnboardIgnoresInstalledNotesCLIApp() throws {
@@ -621,7 +766,12 @@ final class CLITests: XCTestCase {
             "mcp", "install", "--client", "tailscale", "--write-folders", "", "--json",
         ], environment: environment)
         XCTAssertEqual(clearing.0, 1, clearing.1 + clearing.2)
-        XCTAssertTrue((clearing.1 + clearing.2).contains("capability_host_required"), clearing.1 + clearing.2)
+        // An empty value clears the policy. It passes argument validation, then
+        // the temporary home must stop setup before it contacts the host.
+        XCTAssertTrue(clearing.1.isEmpty, clearing.1)
+        let refusal = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(clearing.2.utf8)) as? [String: Any])
+        XCTAssertEqual(refusal["code"] as? String, "host_home_mismatch")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/LaunchAgents/com.saikrishnabolla.notescli.mcp-http.plist").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/Application Support/NotesCLI/mcp-http.json").path))
     }
 
@@ -651,6 +801,8 @@ final class CLITests: XCTestCase {
         try writeConfig(version: 2, writeFolders: "Notes")
         let protected = try run(["mcp", "serve", "--http"], environment: environment)
         XCTAssertTrue(protected.2.contains("invalid_backend"), protected.2)
+        let sample = try run(["--backend", "fake", "mcp", "serve", "--http"], environment: environment)
+        XCTAssertTrue(sample.2.contains("HTTP service requires the default Notes backend"), sample.2)
 
         try writeConfig(version: 1, writeFolders: "Notes")
         let unsafeLegacy = try run(["mcp", "serve", "--http"], environment: environment)
@@ -691,14 +843,23 @@ final class CLITests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claude.path)
         let environment = [
             "HOME": home.path, "CFFIXED_USER_HOME": home.path,
-            "PATH": bin.path + ":/usr/bin:/bin", "CLAUDE_LOG": log.path,
+            "PATH": bin.path + ":/usr/bin:/bin", "CLAUDE_LOG": log.path, "CLAUDE_CONFIG_DIR": "",
         ]
+
+        var custom = environment
+        custom["CLAUDE_CONFIG_DIR"] = home.appendingPathComponent("custom").path
+        let skipped = try run(["mcp", "install", "--client", "claude-code", "--allow-native"], environment: custom)
+        XCTAssertEqual(skipped.0, 0, skipped.2)
+        XCTAssertTrue(skipped.1.contains("skipped (custom Claude Code profile)"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".claude.json").path))
 
         let result = try run(["mcp", "install", "--client", "claude-code", "--allow-native"], environment: environment)
         XCTAssertEqual(result.0, 0, result.2)
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertTrue(calls.contains("mcp add --scope user notescli --"), calls)
         XCTAssertTrue(calls.contains("mcp --allow-native"), calls)
+        XCTAssertFalse(calls.contains("mcp remove"), calls)
 
         let removed = try run(["mcp", "uninstall", "--client", "claude-code", "--json"], environment: environment)
         XCTAssertEqual(removed.0, 0, removed.2)
@@ -723,51 +884,37 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: config), modified)
     }
 
-    func testManifestUninstallKeepsConfigAndRefusesTamperedPaths() throws {
+    func testUninstallPreflightsCustomizedLegacyServiceBeforeRemovingClients() throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path]
-        let support = home.appendingPathComponent("Library/Application Support/NotesCLI")
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        let onboarding = support.appendingPathComponent("onboarding.json")
-        try Data(#"{"schemaVersion":1,"steps":{}}"#.utf8).write(to: onboarding)
-        let manifest = support.appendingPathComponent("install-manifest.json")
-        func writeManifest(path: String) throws {
-            let value: [String: Any] = [
-                "schemaVersion": 1, "owner": "NotesCLI", "mcpClients": [],
-                "files": [["path": path, "category": "config"]],
-            ]
-            try JSONSerialization.data(withJSONObject: value).write(to: manifest)
+        let agent = home.appendingPathComponent("Library/LaunchAgents/com.saikrishnabolla.notescli.capability-host.plist")
+        try FileManager.default.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let custom = Data("My own service settings".utf8)
+        try custom.write(to: agent)
+        let installed = try run(["mcp", "install", "--client", "codex"], environment: environment)
+        XCTAssertEqual(installed.0, 0, installed.2)
+        let config = home.appendingPathComponent(".codex/config.toml")
+        let before = try Data(contentsOf: config)
+        let result = try run(["uninstall", "--dry-run", "--json"], environment: environment)
+        XCTAssertNotEqual(result.0, 0)
+        XCTAssertTrue(result.2.contains("host_agent_not_owned"), result.2)
+        XCTAssertEqual(try Data(contentsOf: agent), custom)
+        XCTAssertEqual(try Data(contentsOf: config), before)
+    }
+
+    func testTemporaryHomeCannotTargetTheSignedInAccountsServices() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path]
+        // Never run a real product uninstall in a subprocess. Redirecting
+        // HOME doesn't redirect the current account's launchd domain.
+        for args in [["uninstall"], ["uninstall", "--keep-config"], ["host", "uninstall"]] {
+            let result = try run(args + ["--dry-run", "--json"], environment: environment)
+            XCTAssertNotEqual(result.0, 0)
+            XCTAssertTrue(result.2.contains("host_home_mismatch"), result.2)
+            XCTAssertFalse(result.1.contains("/Applications/Notes CLI.app"))
         }
-        try writeManifest(path: onboarding.path)
-
-        let kept = try run(["uninstall", "--dry-run", "--keep-config", "--json"], environment: environment)
-        XCTAssertEqual(kept.0, 0, kept.2)
-        XCTAssertFalse(kept.1.contains(onboarding.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: onboarding.path))
-
-        let outside = home.appendingPathComponent("outside.txt")
-        try Data("keep".utf8).write(to: outside)
-        try writeManifest(path: outside.path)
-        let refused = try run(["uninstall", "--json"], environment: environment)
-        XCTAssertNotEqual(refused.0, 0)
-        XCTAssertTrue(refused.2.contains("uninstall_path_refused"), refused.2)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
-
-        try writeManifest(path: onboarding.path)
-        let removed = try run(["uninstall", "--json"], environment: environment)
-        XCTAssertEqual(removed.0, 0, removed.2)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: onboarding.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: manifest.path))
-
-        let log = home.appendingPathComponent("Library/Logs/notescli-mcp-http.log")
-        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("log".utf8).write(to: log)
-        try writeManifest(path: log.path)
-        let removedLog = try run(["uninstall", "--json"], environment: environment)
-        XCTAssertEqual(removedLog.0, 0, removedLog.2)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: manifest.path))
     }
     func testGlobalOptionsAndParsing() throws {
         for args in [["--backend", "fake", "accounts", "--json"], ["accounts", "--backend", "fake", "--json"], ["--json", "--backend", "fake", "accounts"]] {
@@ -849,6 +996,8 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(capabilities.0, 0, capabilities.2)
         let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(capabilities.1.utf8)) as? [String: Any])
         XCTAssertEqual((report["features"] as? [[String: Any]])?.count, 96)
+        XCTAssertEqual((report["permissions"] as? [String: String])?["fullDiskAccess"], "not checked")
+        XCTAssertEqual(report["nativeFrameworkLoaded"] as? Bool, false)
 
         let blocked = try run(["--backend", "fake", "capabilities", "--write", "Print", "--json"])
         XCTAssertNotEqual(blocked.0, 0)
@@ -897,7 +1046,7 @@ final class CLITests: XCTestCase {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: home) }
         let environment = ["CFFIXED_USER_HOME": home.path]
-        let database = home.appendingPathComponent("Library/Application Support/NotesCLI/anchors.sqlite")
+        let database = home.appendingPathComponent(".notescli-fake/anchors.sqlite")
 
         for arguments in [["anchor", "add", "welcome", "--offset", "0"], ["anchor", "prune"]] {
             let result = try run(["--backend", "fake", "--read-only", "--json"] + arguments, environment: environment)
@@ -921,7 +1070,7 @@ final class CLITests: XCTestCase {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: home) }
         let environment = ["CFFIXED_USER_HOME": home.path]
-        let support = home.appendingPathComponent("Library/Application Support/NotesCLI")
+        let support = home.appendingPathComponent(".notescli-fake")
         let journalNames = ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm"]
 
         let list = try run(["--backend", "fake", "--read-only", "--json", "journal", "list"], environment: environment)
@@ -1080,7 +1229,7 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(dryRunArguments["page_sha256"], "")
         XCTAssertEqual(dryRunArguments["perspective_correct"], "true")
 
-        // "welcome" exists only in the fake store, so a native write could not succeed.
+        // A real note could be titled "welcome". The sample dispatch must remain local.
         let scan = try run(["--backend", "fake", "--engine=native", "--json", "scan", "add", "welcome", first.path, second.path],
                            environment: environment)
         XCTAssertEqual(scan.0, 0, scan.2)
@@ -1100,6 +1249,7 @@ final class CLITests: XCTestCase {
                 (try JSONSerialization.jsonObject(with: Data(edited.1.utf8)) as? [String: Any])?["result"] as? [String: Any]
             )
             XCTAssertEqual(result["outcome"] as? String, "unverified")
+            XCTAssertEqual((result["noteID"] as? [String: Any])?["uuid"] as? String, "welcome")
             XCTAssertTrue((result["message"] as? String ?? "").contains("Apple Notes was not changed"))
         }
         let invalidMove = try run(["--backend", "fake", "--engine=native", "--json", "scan", "move",
@@ -1159,7 +1309,51 @@ final class CLITests: XCTestCase {
         )
         XCTAssertEqual(groupingResult["outcome"] as? String, "unverified")
         XCTAssertEqual(groupingResult["folderID"] as? String, "fake-folder")
+        for command in [["checklist", "auto-sort", "--enabled", "true"], ["accounts", "--set-default", "Demo"]] {
+            let response = try run(["--backend", "fake", "--json"] + command, environment: environment)
+            XCTAssertEqual(response.0, 0, response.2)
+            XCTAssertTrue(response.1.contains("Apple Notes was not changed"), response.1)
+        }
         XCTAssertEqual(try Data(contentsOf: preferences), sentinel)
+    }
+
+    func testSampleCommandsStopBeforeNativeInputsAndKeepStateSeparate() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let env = ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "NOTESCLI_BACKEND": "fake"]
+        let path = home.appendingPathComponent("absent.svg").path
+        for command in [
+            ["drawing", "create", "--folder", "Notes", "--title", "Sample", "--svg", path],
+            ["drawing", "add", "welcome", "--svg", path, "--legacy"],
+            ["diagram", "create", "--folder", "Notes", "--title", "Sample", "--file", path],
+            ["diagram", "add", "welcome", "--file", path],
+            ["recording", "create", "--folder", "Notes", "--title", "Sample", "--file", path],
+            ["recording", "add", "welcome", "--file", path],
+            ["add", "Sample", "--body", "Body", "--attach", path], ["attach", "welcome", path],
+            ["smart-folder", "create", "Sample", "--tags", "demo", "--match", "any"],
+            ["folder", "move", "Notes"], ["folder", "sort", "Notes", "--by", "title"],
+            ["selection"], ["wait-sync", "welcome", "--timeout", "0"]
+        ] {
+            let result = try run(["--json"] + command, environment: env)
+            XCTAssertNotEqual(result.0, 0, "\(command): \(result.1)")
+            XCTAssertTrue(result.2.contains("native_unavailable"), "\(command): \(result.2)")
+        }
+        let edit = try run(["--json", "write", "id:welcome", "--body", "New text", "--wait-sync"], environment: env)
+        XCTAssertEqual(edit.0, 0, edit.2)
+        XCTAssertTrue(edit.1.contains("verified"), edit.1)
+        XCTAssertFalse(edit.1.contains("syncPending"), edit.1)
+        let journal = try WriteJournal(url: home.appendingPathComponent(".notescli-fake/journal.sqlite"))
+        let entry = try XCTUnwrap(journal.list(operation: "writeMarkdown").first)
+        XCTAssertEqual(entry.stableDispatchIdentity, "welcome")
+        XCTAssertNotNil(entry.snapshotID)
+        XCTAssertNotNil(entry.postRevision)
+        let anchor = try run(["anchor", "add", "welcome", "--offset", "0"], environment: env)
+        XCTAssertEqual(anchor.0, 0, anchor.2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent(".notescli-fake/anchors.sqlite").path))
+        let support = home.appendingPathComponent("Library/Application Support/NotesCLI")
+        for name in ["journal.sqlite", "snapshots", "anchors.sqlite"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent(name).path))
+        }
     }
 
     func testSettingsShowListsEverySupportedSettingAndPreferenceWritesPlanTheirPreimage() throws {
@@ -1286,6 +1480,34 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(missingAttachment.0, 3)
         XCTAssertTrue(missingAttachment.2.contains("attachment_not_found"))
     }
+    func testFolderSyncChecksWriteFoldersAndBacksUpOnlyEditedNotes() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let directory = home.appendingPathComponent("markdown"), snapshots = home.appendingPathComponent(".notescli-fake/snapshots")
+        var env = ["HOME": home.path, "NOTESCLI_BACKEND": "fake", "NOTESCLI_WRITE_FOLDERS": "Private"]
+        let command = ["sync", directory.path, "--folder", "Notes", "--json"]
+        for suffix in [["--dry-run"], []] {
+            let denied = try run(command + suffix, environment: env)
+            XCTAssertNotEqual(denied.0, 0)
+            XCTAssertTrue(denied.2.contains("write_not_allowed"), denied.2)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        }
+        env["NOTESCLI_WRITE_FOLDERS"] = "Notes"
+        let first = try run(command, environment: env)
+        XCTAssertEqual(first.0, 0, first.2)
+        let file = directory.appendingPathComponent("Welcome.md")
+        try Data("---\nnotes-id: welcome\n---\nnew draft".utf8).write(to: file)
+        let status = try run(["sync", "status", "--dir", directory.path, "--read-only", "--json"], environment: env)
+        XCTAssertEqual(status.0, 0, status.2)
+        XCTAssertTrue(status.1.contains("updateNote"), status.1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshots.path))
+        let updated = try run(command, environment: env)
+        XCTAssertEqual(updated.0, 0, updated.2)
+        let saved = SnapshotStore(rootURL: snapshots, attachmentRoots: [])
+        XCTAssertEqual(try saved.load("welcome").note.document?.text, try InMemoryNotes.sample().note("welcome").document?.text)
+        XCTAssertTrue(try saved.history("shopping").isEmpty)
+    }
+
     func testExportsAndFileInput() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cli-tests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1312,6 +1534,31 @@ final class CLITests: XCTestCase {
         let denied = try run(["--backend", "fake", "file", "push", syncFile.path, "--write-folders", "Personal", "--json"])
         XCTAssertEqual(denied.0, 1, denied.2)
         XCTAssertTrue(denied.2.contains("write_not_allowed"), denied.2)
+        let environment = ["HOME": directory.path, "NOTESCLI_BACKEND": "fake"]
+        let journal = directory.appendingPathComponent(".notescli-fake/journal.sqlite")
+        let command = ["file", "push", syncFile.path, "--write-folders", "Notes", "--json"]
+        let planned = try run(command + ["--read-only", "--dry-run"], environment: environment)
+        XCTAssertEqual(planned.0, 0, planned.2)
+        XCTAssertTrue(planned.1.contains(#""action":"push""#), planned.1)
+        let plan = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(planned.1.utf8)) as? [String: Any])
+        let reviewed = command + ["--expect-revision", try XCTUnwrap(plan["revision"] as? String),
+                                  "--expect-file-sha256", try XCTUnwrap(plan["fileSHA256"] as? String)]
+        let editedHeader = markdown.replacingOccurrences(of: "modified:", with: "editor: Taylor\nmodified:")
+        try Data(editedHeader.utf8).write(to: syncFile)
+        let staleFile = try run(reviewed, environment: environment)
+        XCTAssertNotEqual(staleFile.0, 0)
+        XCTAssertTrue(staleFile.2.contains("stale_file"), staleFile.2)
+        XCTAssertEqual(try Data(contentsOf: syncFile), Data(editedHeader.utf8))
+        try Data(markdown.utf8).write(to: syncFile)
+        XCTAssertEqual(try run(command + ["--read-only"], environment: environment).0, 4)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+        let pushed = try run(reviewed, environment: environment)
+        XCTAssertEqual(pushed.0, 0, pushed.2)
+        let entry = try XCTUnwrap(WriteJournal(url: journal).list(operation: "filePush").first)
+        XCTAssertEqual(entry.stableDispatchIdentity, "welcome")
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: entry.arguments) as? [String: String])?["engine"], "scripting")
+        XCTAssertNotNil(entry.snapshotID)
+        XCTAssertNotNil(entry.postRevision)
     }
     func testStdioMCPAndCompletion() throws {
         let requests = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"# + "\n" + #"{"jsonrpc":"2.0","method":"notifications/initialized"}"# + "\n" + #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"# + "\n"

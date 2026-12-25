@@ -23,7 +23,7 @@ public enum NoteSyncWaiter {
         let deadline = Date().addingTimeInterval(max(0, timeout))
         var postWriteVersion: Int?
         repeat {
-            let summary = try SQLiteNotesStore(refresh: true).summary(noteID)
+            let summary = try SQLiteNotesStore(refresh: true).summary("id:" + noteID)
             if postWriteVersion == nil, summary.modified.map({ $0 >= modifiedAfter }) == true {
                 postWriteVersion = summary.syncState?.currentLocalVersion
             }

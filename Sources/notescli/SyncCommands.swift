@@ -1,7 +1,30 @@
 import ArgumentParser
 import Foundation
 import NotesCore
+import NotesSafety
 import NotesSync
+
+private func syncFolder(_ request: SyncOptions, options: GlobalOptions, allowDowngrade: Bool) throws -> SyncReport {
+    let backend = try request.dryRun ? options.backends() : options.writable(live: true)
+    guard backend.fidelity == .full else {
+        throw NotesError("limited_read_unsupported", "Folder sync needs full Notes access to check attachments and sharing.")
+    }
+    // A preview must use the same attachment policy as the real writer.
+    let writer = try bodyRewriteWriter(options: options, allowDowngrade: allowDowngrade, allowShared: false,
+                                       assetBaseDirectory: request.directory, backend: backend)
+    let allowed = WriteAllowlist(ProcessInfo.processInfo.environment["NOTESCLI_WRITE_FOLDERS"])
+    var saved = Set<String>()
+    let sync = MarkdownSync(reader: backend.reader, writer: writer, checkRoot: { try allowed.require($0.path) }, checkWrite: { note in
+        try allowed.require(note.summary.folderPath)
+        guard !request.dryRun, note.summary.isShared != true, saved.insert(note.summary.id.uuid).inserted else { return }
+        _ = try SafetyExecutor.saveSnapshot(note, backend: backend, native: writer is NativeBodyWriter)
+        let current = try backend.freshNote(note.summary.id)
+        guard NoteRevision.value(current) == NoteRevision.value(note) else {
+            throw NotesError("stale_note", "The note changed while saving its backup. Check both copies again.")
+        }
+    })
+    return try sync.run(request)
+}
 
 struct SyncCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "sync", abstract: "Synchronize Markdown files with a Notes folder.")
@@ -20,15 +43,8 @@ struct SyncCommand: ParsableCommand {
         guard let selectedFolder = folder ?? MarkdownSync.syncedFolder(at: url) else {
             throw NotesError("invalid_sync_folder", "Provide --folder for the first sync.")
         }
-        let backend = try (dryRun || isStatus) ? options.backends() : options.writable()
-        let writer: (any NotesWriting)?
-        if dryRun || isStatus { writer = nil }
-        else {
-            writer = try bodyRewriteWriter(options: options, allowDowngrade: allowDowngrade,
-                                           allowShared: false, assetBaseDirectory: url, backend: backend)
-        }
-        let report = try MarkdownSync(reader: backend.reader, writer: writer).run(
-            SyncOptions(directory: url, folder: selectedFolder, propagateDeletes: propagateDeletes, dryRun: dryRun || isStatus))
+        let request = SyncOptions(directory: url, folder: selectedFolder, propagateDeletes: propagateDeletes, dryRun: dryRun || isStatus)
+        let report = try syncFolder(request, options: options, allowDowngrade: allowDowngrade)
         try printSync(report, json: options.json)
     }
 }
@@ -50,17 +66,10 @@ struct SyncDaemonCommand: ParsableCommand {
         guard let selectedFolder = folder ?? MarkdownSync.syncedFolder(at: url) else {
             throw NotesError("invalid_sync_folder", "Provide --folder for the first sync.")
         }
+        let request = SyncOptions(directory: url, folder: selectedFolder, propagateDeletes: propagateDeletes, dryRun: dryRun)
         while true {
             do {
-                let backend = try dryRun ? options.backends() : options.writable()
-                let writer: (any NotesWriting)?
-                if dryRun { writer = nil }
-                else {
-                    writer = try bodyRewriteWriter(options: options, allowDowngrade: allowDowngrade,
-                                                   allowShared: false, assetBaseDirectory: url, backend: backend)
-                }
-                let report = try MarkdownSync(reader: backend.reader, writer: writer).run(
-                    SyncOptions(directory: url, folder: selectedFolder, propagateDeletes: propagateDeletes, dryRun: dryRun))
+                let report = try syncFolder(request, options: options, allowDowngrade: allowDowngrade)
                 try printSync(report, json: options.json)
             } catch let error as NotesSyncError {
                 if case .writeUnknown = error { throw error }
@@ -81,14 +90,15 @@ struct WatchCommand: ParsableCommand {
     func validate() throws { if interval <= 0 { throw ValidationError("--interval must be greater than zero.") } }
 
     func run() throws {
-        let backendName = options.backend
+        let backendName = options.backendName
         let poller = NoteEventPoller(makeReader: { try Backends.make(backendName).reader }, folder: folder)
         _ = try poller.poll()
         let wal = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Group Containers/group.com.apple.notes/NoteStore.sqlite-wal")
-        let wakeup = NotesDatabaseWakeup(walURL: wal)
+        let wakeup = backendName == "fake" ? nil : NotesDatabaseWakeup(walURL: wal)
         while true {
-            wakeup.wait(timeout: interval)
+            if let wakeup { wakeup.wait(timeout: interval) }
+            else { Thread.sleep(forTimeInterval: interval) }
             for event in try poller.poll() {
                 if options.json { try Output.json(event) }
                 else { Output.table(["EVENT", "ID", "TITLE", "FOLDER"], [[event.kind.rawValue, event.noteID, event.title, event.folder.joined(separator: " > ")]]) }
@@ -103,6 +113,7 @@ struct WatchCommand: ParsableCommand {
         }
         let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/sh"); process.arguments = ["-c", command]
         process.environment = ProcessInfo.processInfo.environment.merging([
+            "NOTESCLI_BACKEND": options.backendName,
             "NOTESCLI_EVENT": event.kind.rawValue, "NOTESCLI_NOTE_ID": event.noteID,
             "NOTESCLI_TITLE": event.title, "NOTESCLI_FOLDER": event.folder.joined(separator: " > "),
         ]) { _, value in value }

@@ -16,11 +16,17 @@ private struct UnknownWriter: NotesWriting {
 }
 final class WriteOutcomeTests: XCTestCase {
     func testUnknownOutcomeIsAnExplicitToolFailure() throws {
-        let server = MCPServer(reader: InMemoryNotes.sample(), writer: UnknownWriter())
-        let response = server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": "create_note", "arguments": ["title": "Synthetic", "body": "Body"]]])!
-        let result = response["result"] as! [String: Any]
-        XCTAssertEqual(result["isError"] as? Bool, true)
-        let structured = result["structuredContent"] as! [String: Any]
-        XCTAssertEqual((structured["result"] as? [String: Any])?["outcome"] as? String, "unknown")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let server = MCPServer(reader: InMemoryNotes.sample(), writer: UnknownWriter(), stateRoot: directory)
+        let args = ["title": "Synthetic", "body": "Body", "idempotency_key": "timeout"]
+        for attempt in 1...2 {
+            let response = server.handle(["jsonrpc": "2.0", "id": attempt, "method": "tools/call", "params": ["name": "create_note", "arguments": args]])!
+            let result = response["result"] as! [String: Any]
+            XCTAssertEqual(result["isError"] as? Bool, true)
+            let structured = result["structuredContent"] as! [String: Any]
+            XCTAssertEqual((structured["result"] as? [String: Any])?["outcome"] as? String, "unknown")
+            XCTAssertEqual(structured["replayed"] as? Bool ?? false, attempt == 2)
+        }
     }
 }

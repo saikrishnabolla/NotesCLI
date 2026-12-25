@@ -78,7 +78,7 @@ public final class ParagraphAnchorStore: @unchecked Sendable {
               let anchor = Self.anchor(row), let stored = row["text"], let fingerprint = row["fingerprint"] else {
             throw NotesError("anchor_not_found", "No anchor matches the reference.")
         }
-        let note = try reader.note(anchor.noteID)
+        let note = try reader.note("id:" + anchor.noteID)
         guard let text = note.document?.text else { throw NotesError("note_locked", "The note body is unavailable.") }
         let paragraphs = Self.paragraphs(text)
         let exact = paragraphs.filter { Self.fingerprint($0.text) == fingerprint && Self.normalized($0.text) == stored }

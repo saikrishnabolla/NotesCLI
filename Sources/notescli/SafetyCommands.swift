@@ -44,10 +44,10 @@ func selectedNotes(reader: any NotesReading, refs: [String], fromQuery: String?,
     var notes = try refs.map { try reader.note($0) }
     if fromQuery != nil || folder != nil || account != nil || tag != nil {
         let summaries = try reader.notes(NoteQuery(folder: folder, account: account, text: fromQuery, tag: tag))
-        notes += try summaries.map { try reader.note($0.id.uuid) }
+        notes += try summaries.map { try reader.note($0.id.reference) }
     }
     var seen: Set<String> = []
-    notes = notes.filter { seen.insert($0.summary.id.uuid).inserted }
+    notes = notes.filter { seen.insert($0.summary.id.reference).inserted }
     guard !notes.isEmpty else { throw NotesError("note_not_found", "No notes matched.") }
     guard notes.count <= max else { throw NotesError("max_exceeded", "Matched \(notes.count) notes; increase --max to proceed.") }
     return notes
@@ -75,9 +75,25 @@ enum SafetyExecutor {
         WriteAllowlist(options.writeFolders ?? ProcessInfo.processInfo.environment["NOTESCLI_WRITE_FOLDERS"])
     }
 
-    static func run(options: WriteOptions, operation: String, arguments: [String: String], note: Note? = nil,
+    static func saveSnapshot(_ note: Note, backend: Backends, native: Bool) throws -> SnapshotInfo {
+        guard native, !backend.isFake else { return try backend.snapshots.save(note) }
+        let reference = note.summary.id.reference
+        let writer = NativeNotesWriter()
+        let drawings = note.attachments.contains { $0.kind == "drawing" }
+            ? try writer.snapshotDrawingPayloads(reference) : [:]
+        let scans = note.attachments.contains { $0.kind == "scan" || ($0.markupDataBytes ?? 0) > 0 }
+            ? try SQLiteNotesStore(refresh: true).scanMarkupPayloads(reference) : [:]
+        let paper = note.attachments.contains { $0.typeUTI.lowercased().contains("paper") }
+            ? try writer.snapshotPaperBundlePayloads(reference) : [:]
+        let links = note.attachments.contains {
+            $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
+        } ? try writer.snapshotLinkPayloads(reference) : [:]
+        return try backend.snapshots.save(note, drawingPayloads: drawings, paperBundlePayloads: paper,
+                                          linkPayloads: links, scanMarkupPayloads: scans)
+    }
+
+    static func run(_ backend: Backends, options: WriteOptions, operation: String, arguments: [String: String], note: Note? = nil,
                     allowedPaths: [[String]] = [], destructive: Bool = true, plan: DryRunPlan, emitDryRun: Bool = true,
-                    capturePrivatePayloads: Bool = true,
                     finishArguments: (() -> [String: String])? = nil,
                     action: () throws -> WriteResult) throws -> WriteResult? {
         let guardrail = allowlist(options)
@@ -105,7 +121,7 @@ enum SafetyExecutor {
         var recordedArguments = arguments.merging(["operation": operation]) { current, _ in current }
         if let note { recordedArguments["stable_id"] = note.summary.id.uuid }
         let data = try JSONSerialization.data(withJSONObject: recordedArguments, options: .sortedKeys)
-        let journal = try WriteJournal()
+        let journal = try WriteJournal(url: backend.journalURL)
         let begun = try journal.begin(operation: operation, arguments: data, idempotencyKey: options.idempotencyKey)
         if begun.replayed {
             if let result = begun.entry.result { return result }
@@ -117,25 +133,17 @@ enum SafetyExecutor {
         }
         do {
             if destructive, let note {
-                let drawingPayloads = capturePrivatePayloads && plan.engine == "native" && note.attachments.contains(where: { $0.kind == "drawing" })
-                    ? try NativeNotesWriter().snapshotDrawingPayloads(note.summary.id.uuid) : [:]
-                let scanMarkupPayloads = capturePrivatePayloads && plan.engine == "native"
-                    && note.attachments.contains(where: { $0.kind == "scan" || ($0.markupDataBytes ?? 0) > 0 })
-                    ? try SQLiteNotesStore(refresh: true).scanMarkupPayloads(note.summary.id.uuid) : [:]
-                let paperBundlePayloads = capturePrivatePayloads && plan.engine == "native"
-                    && note.attachments.contains(where: { $0.typeUTI.lowercased().contains("paper") })
-                    ? try NativeNotesWriter().snapshotPaperBundlePayloads(note.summary.id.uuid) : [:]
-                let linkPayloads = capturePrivatePayloads && plan.engine == "native"
-                    && note.attachments.contains(where: {
-                        $0.url != nil || ($0.synapseDataBytes ?? 0) > 0 || ($0.linkPreviewMetadataBytes ?? 0) > 0
-                    }) ? try NativeNotesWriter().snapshotLinkPayloads(note.summary.id.uuid) : [:]
-                recordedArguments["snapshot_id"] = try SnapshotStore().save(
-                    note, drawingPayloads: drawingPayloads, paperBundlePayloads: paperBundlePayloads,
-                    linkPayloads: linkPayloads,
-                    scanMarkupPayloads: scanMarkupPayloads
-                ).id
+                recordedArguments["snapshot_id"] = try saveSnapshot(note, backend: backend, native: plan.engine == "native").id
                 let snapshotArguments = try JSONSerialization.data(withJSONObject: recordedArguments, options: .sortedKeys)
                 try journal.updateRecordedArguments(begun.entry.id, arguments: snapshotArguments)
+            }
+            if let note, options.expectRevision != nil || options.ifModified != nil || guardrail.isRestricted {
+                let current = try backend.freshNote(note.summary.id)
+                try guardrail.require(current.summary.folderPath)
+                try ConcurrencyGuard.require(current, ifModified: options.ifModified, expectRevision: options.expectRevision)
+                guard current.summary.folderID == note.summary.folderID, current.summary.isShared == note.summary.isShared else {
+                    throw NotesError("stale_note", "The note moved or its sharing settings changed during backup.")
+                }
             }
             let started = Date().addingTimeInterval(-1)
             var result = try action()
@@ -144,8 +152,7 @@ enum SafetyExecutor {
                 recordedArguments.merge(extra) { _, new in new }
                 undoMetadataChanged = true
             }
-            if let note,
-               let current = try? SQLiteNotesStore(refresh: true).note(note.summary.id.uuid) {
+            if let note, let current = try? backend.freshNote(note.summary.id) {
                 recordedArguments["post_revision"] = ConcurrencyGuard.revision(current)
                 undoMetadataChanged = true
             }
@@ -160,7 +167,7 @@ enum SafetyExecutor {
             }
             if result.operationID == nil { result.operationID = begun.entry.id }
             result.journalID = begun.entry.id
-            if options.waitSync, result.outcome == .verified, let noteID = result.noteID?.uuid, !noteID.isEmpty {
+            if options.waitSync, !backend.isFake, result.outcome == .verified, let noteID = result.noteID?.uuid, !noteID.isEmpty {
                 result.syncPending = !((try? NoteSyncWaiter.wait(noteID: noteID, modifiedAfter: started, timeout: options.syncTimeout)) ?? false)
             }
             let outcome = JournalOutcome(rawValue: result.outcome.rawValue) ?? .failed
@@ -178,7 +185,7 @@ enum SafetyExecutor {
         let matches = try reader.folders(account: nil).filter {
             $0.id == ref || $0.coreDataID == ref || $0.name == ref || $0.path.joined(separator: " > ") == ref
         }
-        if matches.count > 1 {
+        if matches.count > 1, !(reader is InMemoryNotes) {
             let active = try ScriptingNotesWriter().listFoldersViaScripting().filter {
                 $0.id == ref || $0.path.last == ref || $0.path.joined(separator: " > ") == ref
             }
@@ -205,7 +212,7 @@ enum SafetyExecutor {
     static func html(_ note: Note) -> String { note.document?.html(attachments: note.attachments) ?? "" }
     static func plannedHTML(_ note: Note, backend: Backends, write: WriteOptions) throws -> String {
         guard write.dryRun, !backend.isFake else { return html(note) }
-        return try backend.writer().htmlBody(note.summary.id.uuid)
+        return try backend.writer().htmlBody(note.summary.id.reference)
     }
     static func bodyHTML(title: String, markdown: String) -> String {
         "<h1>\(MarkdownToNotesHTML.escape(title))</h1>" + MarkdownToNotesHTML.convert(markdown).html
@@ -259,7 +266,7 @@ struct JournalList: ParsableCommand {
     @OptionGroup var options: GlobalOptions
     @Option var limit = 100
     func run() throws {
-        let items = try WriteJournal.openReadOnlyIfExists()?.list(limit: limit) ?? []
+        let items = try WriteJournal.openReadOnlyIfExists(url: options.stateRoot.appendingPathComponent("journal.sqlite"))?.list(limit: limit) ?? []
         if options.json { try Output.json(items) }
         else { Output.table(["OPERATION ID", "OP", "STARTED", "OUTCOME", "NOTE"], items.map {
             [$0.id, $0.operation, ISO8601DateFormatter().string(from: $0.started), $0.outcome.rawValue, $0.noteID ?? ""]
@@ -271,8 +278,8 @@ struct JournalResolve: ParsableCommand {
     @OptionGroup var options: GlobalOptions
     @Argument var operationIDs: [String] = []
     func run() throws {
-        _ = try options.writable()
-        let journal = try WriteJournal(), reader = try options.backends().reader
+        let backend = try options.writable()
+        let journal = try WriteJournal(url: backend.journalURL), reader = backend.reader
         let candidates = try journal.unresolved().filter { operationIDs.isEmpty || operationIDs.contains($0.id) }
         var settled: [JournalEntry] = []
         for entry in candidates {
@@ -284,7 +291,7 @@ struct JournalResolve: ParsableCommand {
             }
             var verified = false
             var resolvedNoteID: String? = stableID
-            let note = try? reader.note(stableID)
+            let note = try? reader.note("id:" + stableID)
             if let note {
                 let actual = note.document?.plainText(attachments: note.attachments) ?? ""
                 let expected = MarkdownToNotesHTML.plainText(argument("body") ?? "")
@@ -308,7 +315,10 @@ struct JournalResolve: ParsableCommand {
                 case "moveFolder":
                     let stableParentID = argument("stable_parent_id")
                     let parentID = stableParentID?.isEmpty == false ? stableParentID : nil
-                    verified = folders.contains { $0.id == stableID && $0.parentID == parentID }
+                    let accountID = argument("account_id")
+                    verified = folders.contains {
+                        $0.id == stableID && $0.parentID == parentID && (accountID == nil || $0.accountID == accountID)
+                    }
                 case "deleteFolder":
                     verified = !folders.contains { $0.id == stableID }
                 default: break
@@ -329,7 +339,8 @@ struct HistoryCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
     @Argument var ref: String
     func run() throws {
-        let note = try options.backends().reader.note(ref), items = try SnapshotStore().history(note.summary.id.uuid)
+        let backend = try options.backends(), note = try backend.reader.note(ref)
+        let items = try backend.snapshots.history(note.summary.id.uuid)
         if options.json { try Output.json(items) }
         else { Output.table(["SNAPSHOT", "CREATED", "TITLE", "FOLDER", "RESTORABLE"], items.map {
             [$0.id, ISO8601DateFormatter().string(from: $0.created), $0.title, $0.folderPath.joined(separator: " > "), $0.restorable ? "yes" : "no"]
@@ -343,8 +354,8 @@ struct DiffCommand: ParsableCommand {
     @Argument var ref: String
     @Argument var snapshot: String?
     func run() throws {
-        let note = try options.backends().reader.note(ref)
-        let old = try SnapshotStore().load(note.summary.id.uuid, snapshot: snapshot).markdown
+        let backend = try options.backends(), note = try backend.reader.note(ref)
+        let old = try backend.snapshots.load(note.summary.id.uuid, snapshot: snapshot).markdown
         let current = note.document?.markdown(attachments: note.attachments) ?? ""
         print(SnapshotLineDiff.unified(snapshot: old, current: current))
     }
@@ -354,7 +365,7 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
     let backend = try options.writable()
     var targetRef = ref
     var selectedSnapshotID = snapshotID
-    if let entry = try WriteJournal.openReadOnlyIfExists()?.entry(id: ref) {
+    if let entry = try WriteJournal.openReadOnlyIfExists(url: backend.journalURL)?.entry(id: ref) {
         guard snapshotID == nil else { throw NotesError("invalid_revert", "A journal operation ID cannot be combined with a snapshot ID.") }
         guard entry.outcome == .verified else {
             throw NotesError("unsafe_undo", "Only a verified journal operation can be undone automatically.")
@@ -372,21 +383,22 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
         guard let postRevision = entry.postRevision else {
             throw NotesError("journal_post_state_missing", "Journal operation \(entry.id) has no verified post-write revision; refusing unsafe undo.")
         }
-        let current = try backend.reader.note(noteID)
+        let current = try backend.reader.note("id:" + noteID)
         guard ConcurrencyGuard.revision(current) == postRevision else {
             throw NotesError("undo_conflict", "The note changed after journal operation \(entry.id); refusing to overwrite later edits.")
         }
-        targetRef = noteID
+        targetRef = "id:" + noteID
         selectedSnapshotID = snapshotID
     }
     let current = try backend.reader.note(targetRef)
-    let snapshot = try SnapshotStore().loadRestorable(current.summary.id.uuid, snapshot: selectedSnapshotID)
+    let snapshot = try backend.snapshots.loadRestorable(current.summary.id.uuid, snapshot: selectedSnapshotID)
     let selected = try UnifiedNative.engine(options, scriptingAvailable: true, fake: backend.isFake)
     if selected == .scripting {
         try SnapshotRestorePolicy.requireScriptingRestoreAllowed(snapshot.note, allowDowngrade: write.allowDowngrade)
         try SafetyExecutor.requireAttachmentSafety(current, allowLoss: write.allowAttachmentLoss || write.allowDowngrade)
     }
     let scriptingWriter = try backend.writer(), target = current.summary.id.uuid
+    let reference = current.summary.id.reference
     let paths = [current.summary.folderPath, snapshot.note.summary.folderPath]
     let restoreOperation = selected == .native ? "restoreSnapshot" : "replaceBody"
     let replacePlan = DryRunPlan(operation: restoreOperation, target: target, arguments: ["snapshot": snapshot.info.id],
@@ -405,7 +417,7 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
     if write.dryRun {
         let plans = [replacePlan, renamePlan, movePlan].compactMap { $0 }
         for plan in plans {
-            _ = try SafetyExecutor.run(options: write, operation: plan.operation,
+            _ = try SafetyExecutor.run(backend, options: write, operation: plan.operation,
                 arguments: plan.arguments.merging(["ref": target]) { $1 }, note: current,
                 allowedPaths: paths, destructive: true, plan: plan, emitDryRun: false, action: {
                     throw NotesError("dry_run_dispatched", "A dry-run attempted to dispatch a write.")
@@ -417,20 +429,20 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
     var replaceWrite = write
     replaceWrite.idempotencyKey = write.idempotencyKey.map { "\($0):replace" }
     var capturedNative: NativeWriteResult?
-    if let result = try SafetyExecutor.run(options: replaceWrite, operation: restoreOperation, arguments: ["ref": target, "snapshot": snapshot.info.id, "engine": selected.rawValue],
+    if let result = try SafetyExecutor.run(backend, options: replaceWrite, operation: restoreOperation, arguments: ["ref": target, "snapshot": snapshot.info.id, "engine": selected.rawValue],
         note: current, allowedPaths: paths, destructive: true, plan: replacePlan,
         action: {
             switch selected {
             case .native where backend.isFake:
                 return try scriptingWriter.replaceBody(
-                    target, markdown: snapshot.markdown,
+                    reference, markdown: snapshot.markdown,
                     allowAttachmentLoss: write.allowAttachmentLoss || write.allowDowngrade
                 )
             case .native:
                 let value = try NativeNotesWriter().restoreSnapshot(
-                    target,
+                    reference,
                     snapshot: snapshot.note,
-                    material: try SnapshotStore().restoreMaterial(for: snapshot),
+                    material: try backend.snapshots.restoreMaterial(for: snapshot),
                     expectedRevision: ConcurrencyGuard.revision(current),
                     expectedModified: current.summary.modified,
                     allowShared: write.allowShared
@@ -438,7 +450,7 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
                 capturedNative = value
                 return value.writeResult
             case .scripting:
-                return try scriptingWriter.replaceBody(target, markdown: snapshot.markdown,
+                return try scriptingWriter.replaceBody(reference, markdown: snapshot.markdown,
                                                         allowAttachmentLoss: write.allowAttachmentLoss || write.allowDowngrade)
             }
         }) {
@@ -455,17 +467,17 @@ private func restore(_ ref: String, snapshotID: String?, options: GlobalOptions,
     followupWrite.expectRevision = nil
     if let renamePlan {
         followupWrite.idempotencyKey = write.idempotencyKey.map { "\($0):rename" }
-        _ = try SafetyExecutor.run(options: followupWrite, operation: "renameNote", arguments: ["ref": target, "title": snapshot.note.summary.title],
-            note: try backend.reader.note(target), allowedPaths: paths, destructive: true,
+        _ = try SafetyExecutor.run(backend, options: followupWrite, operation: "renameNote", arguments: ["ref": target, "title": snapshot.note.summary.title],
+            note: try backend.freshNote(current.summary.id), allowedPaths: paths, destructive: true,
             plan: renamePlan,
-            action: { try scriptingWriter.renameNote(target, title: snapshot.note.summary.title) })
+            action: { try scriptingWriter.renameNote(reference, title: snapshot.note.summary.title) })
     }
     if let movePlan, let destination {
         followupWrite.idempotencyKey = write.idempotencyKey.map { "\($0):move" }
-        _ = try SafetyExecutor.run(options: followupWrite, operation: "moveNote", arguments: ["ref": target, "folder": destination],
-            note: try backend.reader.note(target), allowedPaths: paths, destructive: true,
+        _ = try SafetyExecutor.run(backend, options: followupWrite, operation: "moveNote", arguments: ["ref": target, "folder": destination],
+            note: try backend.freshNote(current.summary.id), allowedPaths: paths, destructive: true,
             plan: movePlan,
-            action: { try scriptingWriter.moveNote(target, toFolder: destination) })
+            action: { try scriptingWriter.moveNote(reference, toFolder: destination) })
     }
 }
 
@@ -488,12 +500,12 @@ private func restore(entry: JournalEntry, action: JournalRestoreAction, options:
     case .defaultAccount(let identifier):
         target = identifier; paths = []
     case .quickNote(let noteID, _):
-        let note = try backend.reader.note(noteID)
+        let note = try backend.reader.note("id:" + noteID)
         target = note.summary.id.uuid; paths = [note.summary.folderPath]
     case .scanFilter(let noteID, _, _, _, _), .scanOrientation(let noteID, _, _, _, _),
          .scanCrop(let noteID, _, _, _, _), .scanMove(let noteID, _, _, _, _),
          .scanUndelete(let noteID, _, _, _, _), .scanDeletePages(let noteID, _, _, _):
-        let note = try backend.reader.note(noteID)
+        let note = try backend.reader.note("id:" + noteID)
         target = note.summary.id.uuid; paths = [note.summary.folderPath]
     case .folderSort(let folderID, _, _), .folderDateGrouping(let folderID, _), .smartFolderQuery(let folderID, _):
         let folder = try SafetyExecutor.folder(folderID, reader: backend.reader)
@@ -503,8 +515,9 @@ private func restore(entry: JournalEntry, action: JournalRestoreAction, options:
     let arguments = ["operation_id": entry.id, "restored_operation": entry.operation, "engine": "native"]
     let plan = DryRunPlan(operation: "restoreJournalPreimage", target: target, arguments: arguments, resultingHTML: nil, engine: "native")
     var captured: NativeWriteResult?
-    let result = try SafetyExecutor.run(options: write, operation: "restoreJournalPreimage", arguments: arguments,
+    let result = try SafetyExecutor.run(backend, options: write, operation: "restoreJournalPreimage", arguments: arguments,
                                         allowedPaths: paths, plan: plan) {
+        try backend.requireLiveNotes()
         let value: NativeWriteResult
         switch action {
         case .checklistAutoSort(let enabled):
@@ -561,7 +574,7 @@ private func restore(entry: JournalEntry, action: JournalRestoreAction, options:
             value = try writer.setNotesPreference(setting, state: state, expectedCurrent: expected)
         case .quickNote(let noteID, let enabled):
             guard case .quickNote(let expected)? = expectation else { throw unsafeJournalExpectation(entry) }
-            value = try writer.setQuickNote(noteID, enabled: enabled, expectedCurrent: expected,
+            value = try writer.setQuickNote("id:" + noteID, enabled: enabled, expectedCurrent: expected,
                                             allowShared: write.allowShared)
         case .defaultAccount(let identifier):
             guard case .defaultAccount(let expected)? = expectation else { throw unsafeJournalExpectation(entry) }
@@ -581,7 +594,7 @@ private func restore(entry: JournalEntry, action: JournalRestoreAction, options:
                 }
                 return parsed
             }
-            value = try writer.setScanFilter(noteID, attachmentID: attachmentID, pageID: pageID,
+            value = try writer.setScanFilter("id:" + noteID, attachmentID: attachmentID, pageID: pageID,
                                              filter: filter, expectedCurrent: expected,
                                              allowShared: write.allowShared)
         case .scanOrientation(let noteID, let attachmentID, let pageID, let orientationName, let expectedName):
@@ -594,23 +607,23 @@ private func restore(entry: JournalEntry, action: JournalRestoreAction, options:
                 }
                 return parsed
             }
-            value = try writer.setScanOrientation(noteID, attachmentID: attachmentID, pageID: pageID,
+            value = try writer.setScanOrientation("id:" + noteID, attachmentID: attachmentID, pageID: pageID,
                                                   orientation: orientation, expectedCurrent: expected,
                                                   allowShared: write.allowShared)
         case .scanCrop(let noteID, let attachmentID, let pageID, let crop, let expected):
-            value = try writer.setScanCrop(noteID, attachmentID: attachmentID, pageID: pageID,
+            value = try writer.setScanCrop("id:" + noteID, attachmentID: attachmentID, pageID: pageID,
                                            crop: crop, expectedCurrent: expected,
                                            allowShared: write.allowShared)
         case .scanMove(let noteID, let attachmentID, let pageID, let index, let expectedPageIDs):
-            value = try writer.moveScanPage(noteID, attachmentID: attachmentID, pageID: pageID,
+            value = try writer.moveScanPage("id:" + noteID, attachmentID: attachmentID, pageID: pageID,
                                             toIndex: index, expectedPageIDs: expectedPageIDs,
                                             allowShared: write.allowShared)
         case .scanUndelete(let noteID, let attachmentID, let pageID, let index, let expectedPageIDs):
-            value = try writer.restoreScanPage(noteID, attachmentID: attachmentID, pageID: pageID,
+            value = try writer.restoreScanPage("id:" + noteID, attachmentID: attachmentID, pageID: pageID,
                                                toIndex: index, expectedPageIDs: expectedPageIDs,
                                                allowShared: write.allowShared)
         case .scanDeletePages(let noteID, let attachmentID, let pageIDs, let expectedPageIDs):
-            value = try writer.deleteScanPages(noteID, attachmentID: attachmentID, pageIDs: pageIDs,
+            value = try writer.deleteScanPages("id:" + noteID, attachmentID: attachmentID, pageIDs: pageIDs,
                                                expectedPageIDs: expectedPageIDs,
                                                allowShared: write.allowShared)
         }
@@ -641,7 +654,7 @@ struct RevertCommand: ParsableCommand {
 private func bodyEdit(options: GlobalOptions, write: WriteOptions, ref: String, operation: String,
                       arguments: [String: String], resultingHTML: (Note, String) throws -> String,
                       nativeInput: NativeMarkdownInput? = nil,
-                      action: (any NotesWriting) throws -> WriteResult) throws {
+                      action: (any NotesWriting, String) throws -> WriteResult) throws {
     let backend = try options.writable(), note = try backend.reader.note(ref)
     let selected = try UnifiedNative.engine(
         options, scriptingAvailable: true, fake: backend.isFake,
@@ -652,7 +665,8 @@ private func bodyEdit(options: GlobalOptions, write: WriteOptions, ref: String, 
         try SafetyExecutor.requireAttachmentSafety(note, allowLoss: write.allowAttachmentLoss)
     }
     let writer = try backend.writer()
-    let sourceHTML = write.dryRun && !backend.isFake && selected == .scripting ? try writer.htmlBody(note.summary.id.uuid) : SafetyExecutor.html(note)
+    let reference = note.summary.id.reference
+    let sourceHTML = write.dryRun && !backend.isFake && selected == .scripting ? try writer.htmlBody(reference) : SafetyExecutor.html(note)
     let plannedHTML: String
     do { plannedHTML = try resultingHTML(note, sourceHTML) }
     catch {
@@ -662,23 +676,24 @@ private func bodyEdit(options: GlobalOptions, write: WriteOptions, ref: String, 
     let plan = DryRunPlan(operation: operation, target: note.summary.id.uuid, arguments: arguments,
                           resultingHTML: plannedHTML, engine: selected.rawValue)
     var native: NativeWriteResult?
-    if let result = try SafetyExecutor.run(options: write, operation: operation, arguments: arguments.merging(["ref": note.summary.id.uuid]) { $1 },
+    if let result = try SafetyExecutor.run(backend, options: write, operation: operation, arguments: arguments.merging(["ref": note.summary.id.uuid]) { $1 },
         note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan, action: {
-            if selected == .scripting { return try action(writer) }
+            if selected == .scripting || backend.isFake { return try action(writer, reference) }
+            let expected = backend.nativeExpectation(for: note)
             let value: NativeWriteResult
             switch operation {
             case "prependToNote": value = try NativeNotesWriter().prependMarkdown(
-                note.summary.id.uuid, input: nativeInput!, allowShared: write.allowShared
+                reference, input: nativeInput!, allowShared: write.allowShared, expected: expected
             )
             case "insertUnderHeading": value = try NativeNotesWriter().insertMarkdown(
-                note.summary.id.uuid, underHeading: arguments["heading"]!, input: nativeInput!,
-                allowShared: write.allowShared
+                reference, underHeading: arguments["heading"]!, input: nativeInput!,
+                allowShared: write.allowShared, expected: expected
             )
             case "replaceSection": value = try NativeNotesWriter().replaceSection(
-                note.summary.id.uuid, heading: arguments["heading"]!, input: nativeInput!,
-                allowShared: write.allowShared
+                reference, heading: arguments["heading"]!, input: nativeInput!,
+                allowShared: write.allowShared, expected: expected
             )
-            case "replaceText": value = try NativeNotesWriter().replaceText(note.summary.id.uuid, find: arguments["find"]!, replacement: arguments["replacement"]!, allowShared: write.allowShared)
+            case "replaceText": value = try NativeNotesWriter().replaceText(reference, find: arguments["find"]!, replacement: arguments["replacement"]!, allowShared: write.allowShared, expected: expected)
             default: throw NotesError("unsupported_operation", "The native engine does not support \(operation).")
             }
             native = value
@@ -749,7 +764,7 @@ struct PrependCommand: ParsableCommand {
         let markdown = source.source
         let input = NativeMarkdownInput(source: markdown, assetBaseDirectory: source.assetBaseDirectory)
         try bodyEdit(options: options, write: write, ref: ref, operation: "prependToNote", arguments: ["body": markdown], resultingHTML: { _, html in try HTMLPlan.prepend(html, markdown: markdown) }, nativeInput: input) {
-            try $0.prependToNote(ref, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
+            try $0.prependToNote($1, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
         }
     }
 }
@@ -763,7 +778,7 @@ struct InsertUnderHeadingCommand: ParsableCommand {
         let markdown = source.source
         let input = NativeMarkdownInput(source: markdown, assetBaseDirectory: source.assetBaseDirectory)
         try bodyEdit(options: options, write: write, ref: ref, operation: "insertUnderHeading", arguments: ["heading": heading, "body": markdown], resultingHTML: { _, html in try HTMLPlan.insert(html, heading: heading, markdown: markdown) }, nativeInput: input) {
-            try $0.insertUnderHeading(ref, heading: heading, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
+            try $0.insertUnderHeading($1, heading: heading, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
         }
     }
 }
@@ -777,7 +792,7 @@ struct ReplaceSectionCommand: ParsableCommand {
         let markdown = source.source
         let input = NativeMarkdownInput(source: markdown, assetBaseDirectory: source.assetBaseDirectory)
         try bodyEdit(options: options, write: write, ref: ref, operation: "replaceSection", arguments: ["heading": heading, "body": markdown], resultingHTML: { _, html in try HTMLPlan.section(html, heading: heading, markdown: markdown) }, nativeInput: input) {
-            try $0.replaceSection(ref, heading: heading, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
+            try $0.replaceSection($1, heading: heading, markdown: markdown, allowAttachmentLoss: write.allowAttachmentLoss)
         }
     }
 }
@@ -787,7 +802,7 @@ struct ReplaceTextCommand: ParsableCommand {
     @Argument var ref: String; @Argument var find: String; @Argument var replacement: String
     func run() throws {
         try bodyEdit(options: options, write: write, ref: ref, operation: "replaceText", arguments: ["find": find, "replacement": replacement], resultingHTML: { _, html in try HTMLPlan.replace(html, find: find, replacement: replacement) }) {
-            try $0.replaceText(ref, find: find, replacement: replacement, allowAttachmentLoss: write.allowAttachmentLoss)
+            try $0.replaceText($1, find: find, replacement: replacement, allowAttachmentLoss: write.allowAttachmentLoss)
         }
     }
 }
@@ -797,7 +812,7 @@ struct MoveFolder: ParsableCommand {
     @OptionGroup var options: GlobalOptions; @OptionGroup var write: WriteOptions
     @Argument var ref: String; @Argument var parent: String?; @Option var account: String?
     func run() throws {
-        try unifiedNativeFolderMove(options: options, write: write, ref: ref, parent: parent)
+        try unifiedNativeFolderMove(options: options, write: write, ref: ref, parent: parent, account: account)
     }
 }
 
@@ -814,7 +829,7 @@ struct ClipCommand: ParsableCommand {
         let paths = targetPath.map { [$0] } ?? []
         let plan = DryRunPlan(operation: "clip", target: source.absoluteString, arguments: ["folder": folder ?? ""],
                               resultingHTML: SafetyExecutor.bodyHTML(title: clip.title, markdown: clip.markdown))
-        if let result = try SafetyExecutor.run(options: write, operation: "clip", arguments: ["url": url, "title": clip.title, "body": clip.markdown, "folder": folder ?? ""],
+        if let result = try SafetyExecutor.run(backend, options: write, operation: "clip", arguments: ["url": url, "title": clip.title, "body": clip.markdown, "folder": folder ?? ""],
             allowedPaths: paths, plan: plan,
             action: { try backend.writer().createNote(title: clip.title, markdown: clip.markdown, folder: folder) }) {
             try Output.write(result, json: options.json)

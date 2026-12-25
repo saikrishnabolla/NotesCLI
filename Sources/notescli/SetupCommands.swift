@@ -6,11 +6,14 @@ import NotesAutomation
 import NotesCore
 import NotesDiagrams
 import NotesHost
+import NotesIndex
 import NotesMCP
 import NotesNative
 import NotesSafety
 import NotesStore
 import PencilKit
+
+extension MCPToolMode: ExpressibleByArgument {}
 
 enum MCPClient: String, CaseIterable, ExpressibleByArgument {
     case claudeCode = "claude-code"
@@ -36,6 +39,13 @@ enum MCPClient: String, CaseIterable, ExpressibleByArgument {
     }
 }
 
+// Swift ArgumentParser shares an option group between the parent command and
+// its subcommand. Separate options with the same name lose the selected mode.
+struct MCPToolOptions: ParsableArguments {
+    @Option(help: "Choose essential, standard or advanced tools.") var mode: MCPToolMode = .advanced
+    @Flag(help: "Compatibility flag; write-enabled connections include native tools by default.") var allowNative = false
+}
+
 struct MCPRoot: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mcp",
@@ -43,47 +53,67 @@ struct MCPRoot: ParsableCommand {
         subcommands: [MCPInstall.self, MCPUninstall.self, MCPStatus.self, MCPServe.self, MCPToken.self]
     )
     @OptionGroup var options: GlobalOptions
-    @Flag(help: "Compatibility flag; native tools are enabled by default for write-enabled servers.") var allowNative = false
+    @OptionGroup var toolOptions: MCPToolOptions
 
     func run() throws {
         let backend = try options.backends(live: true)
         let selectedWriter: (any NotesWriting)? = options.readOnly ? nil : try backend.writer()
-        let nativeEnabled = allowNative || !options.readOnly
-        let handler: MCPNativeHandler? = nativeEnabled ? { try mcpNativeCall($0, $1, reader: backend.reader) } : nil
+        let nativeEnabled = toolOptions.allowNative || !options.readOnly
+        let handler: MCPNativeHandler? = nativeEnabled && !backend.isFake ? { try mcpNativeCall($0, $1, reader: backend.reader) } : nil
         let environment = ProcessInfo.processInfo.environment
-        let exposure: MCPToolExposureProfile = environment["NOTESCLI_MCP_REMOTE_SAFE"] == "1" ||
-            environment["NOTESCLI_HOST_ACTIVE"] == "1" ? .remote : .local
-        let server = MCPServer(reader: backend.reader, writer: selectedWriter, readOnly: options.readOnly,
+        let exposure = Self.exposure(environment: environment, executable: Bundle.main.executableURL)
+        let server = try MCPServer(reader: backend.reader, writer: selectedWriter, readOnly: options.readOnly,
                                allowNative: nativeEnabled, nativeHandler: handler,
-                               nativeAvailable: { UnifiedNative.nativeAvailable() },
-                               syncWaiter: { try NoteSyncWaiter.wait(noteID: $0, modifiedAfter: $1, timeout: $2) },
+                               nativeAvailable: { !backend.isFake && UnifiedNative.nativeAvailable() },
+                               syncWaiter: { try !backend.isFake && NoteSyncWaiter.wait(noteID: $0, modifiedAfter: $1, timeout: $2) },
                                preferNativeWrites: options.resolvedEngine == .native,
-                               stateRoot: NotesSafetyPaths.applicationSupport, exposureProfile: exposure,
+                               stateRoot: options.stateRoot, exposureProfile: exposure,
+                               toolMode: toolOptions.mode, searchIndexURL: options.searchIndexURL, indexProgressURL: options.indexProgressURL,
                                readFidelity: backend.fidelity.rawValue, unavailableReadFields: backend.unavailableFields)
         server.run()
+    }
+
+    // Setup connects apps to the bundled helper. Keep the same restrictions
+    // if that helper runs directly while the background service is offline.
+    static func exposure(environment: [String: String], executable: URL?) -> MCPToolExposureProfile {
+        if environment["NOTESCLI_MCP_REMOTE_SAFE"] == "1" || environment["NOTESCLI_HOST_ACTIVE"] == "1" ||
+            executable.flatMap(SetupOperations.embeddedApp) != nil { return .remote }
+        return .local
     }
 }
 
 struct MCPServe: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "serve", abstract: "Run an MCP transport.", shouldDisplay: false)
+    @OptionGroup var options: GlobalOptions
     @Flag(help: "Serve authenticated Streamable HTTP on the configured loopback port.") var http = false
 
     func validate() throws {
         guard http else { throw ValidationError("Use --http.") }
     }
 
+    func access(for config: MCPHTTPConfiguration) -> (readOnly: Bool, native: Bool) {
+        (options.readOnly || config.readOnly, !options.readOnly && (config.allowNative || !config.readOnly))
+    }
+
     func run() throws {
+        if options.backendName == "fake" {
+            throw NotesError("invalid_backend", "The HTTP service requires the default Notes backend.")
+        }
         let config = try TailscaleMCP.loadConfiguration()
-        let backend = try Backends.make(nil, live: true)
-        let writer: (any NotesWriting)? = config.readOnly ? nil : try backend.writer()
-        let nativeEnabled = config.allowNative || !config.readOnly
+        try options.requireDefaultBackend()
+        let backend = try options.backends(live: true)
+        let (readOnly, nativeEnabled) = access(for: config)
+        let writer: (any NotesWriting)? = readOnly ? nil : try backend.writer()
         let native: MCPNativeHandler? = nativeEnabled ? { try mcpNativeCall($0, $1, reader: backend.reader) } : nil
-        let mcp = MCPServer(reader: backend.reader, writer: writer, readOnly: config.readOnly,
+        let uploads = MCPUploads(endpoint: readOnly ? nil : config.endpoint)
+        let mcp = MCPServer(reader: backend.reader, writer: writer, readOnly: readOnly,
                             allowNative: nativeEnabled, nativeHandler: native,
                             nativeAvailable: { UnifiedNative.nativeAvailable() },
                             syncWaiter: { try NoteSyncWaiter.wait(noteID: $0, modifiedAfter: $1, timeout: $2) },
                             writeFolders: config.writeFolders,
                             stateRoot: NotesSafetyPaths.applicationSupport, exposureProfile: .remote,
+                            toolMode: config.mode, searchIndexURL: LocalNotesIndex.defaultURL, indexProgressURL: NotesIndexJobs.progressURL,
+                            uploads: uploads,
                             readFidelity: backend.fidelity.rawValue, unavailableReadFields: backend.unavailableFields)
         let endpoint = try HTTPMCPServer.Configuration(
             port: UInt16(config.port),
@@ -91,7 +121,7 @@ struct MCPServe: ParsableCommand {
             allowedHosts: config.allowedHosts,
             allowedOrigins: config.allowedOrigins
         )
-        let server = HTTPMCPServer(configuration: endpoint, handlerFactory: {
+        let server = HTTPMCPServer(configuration: endpoint, uploads: readOnly ? nil : uploads, handlerFactory: {
             let connection = mcp.makeConnection()
             return { mcp.handle($0, connection: connection) }
         })
@@ -108,6 +138,7 @@ struct MCPServe: ParsableCommand {
         interrupt.resume()
         MCPRunLoopWaiter.wait(for: stopped)
         server.stop()
+        mcp.finishBackgroundTools()
     }
 }
 
@@ -125,6 +156,7 @@ struct MCPTokenShow: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "show")
     @OptionGroup var options: GlobalOptions
     func run() throws {
+        try options.requireDefaultBackend()
         let config = try TailscaleMCP.loadConfiguration()
         let value = MCPRemoteCredentials(endpoint: config.endpoint, token: config.token)
         if options.json { try Output.json(value) }
@@ -136,6 +168,7 @@ struct MCPTokenRotate: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "rotate")
     @OptionGroup var options: GlobalOptions
     func run() throws {
+        try options.requireDefaultBackend()
         try TailscaleMCP.rotateToken()
         let config = try TailscaleMCP.loadConfiguration()
         let value = MCPRemoteCredentials(endpoint: config.endpoint, token: config.token)
@@ -198,6 +231,12 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
     func ref() throws -> String {
         guard let value = string("ref") else { throw NotesError("invalid_arguments", "ref is required.") }
         return value
+    }
+    func reviewedNote() throws -> NativeWriteExpectation {
+        guard let expected = arguments["_reviewedNote"] as? NativeWriteExpectation else {
+            throw NotesError("stale_note", "Read the note again before applying this change.")
+        }
+        return expected
     }
     func result(_ value: NativeWriteResult) throws -> MCPNativeResult {
         try MCPNativeResult(result: value.writeResult, operationID: value.operationID, value: value)
@@ -518,7 +557,7 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
                 transcripts[recording.id] = try AudioTranscriber.transcribeRecordingBlocking(recording, locale: string("locale"))
             }
         }
-        return try result(writer.writeRecordingTranscripts(note.summary.id.uuid, transcripts: transcripts, allowShared: allowShared))
+        return try result(writer.writeRecordingTranscripts(note.summary.id.reference, transcripts: transcripts, allowShared: allowShared))
     case "recording_summary_clear":
         return try result(writer.deleteRecordingSummary(
             ref(), attachmentID: string("attachment_id")!, allowShared: allowShared
@@ -619,17 +658,21 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
                                                 expectedPageIDs: arguments["expected_page_ids"] as? [String],
                                                 allowShared: allowShared))
     case "update_note", "write_markdown":
-        return try result(writer.writeMarkdown(ref(), markdown: string("body")!, dryRun: false, backup: false, allowShared: allowShared))
+        return try result(writer.writeMarkdown(ref(), markdown: string("body")!, dryRun: false, backup: false,
+                                                allowShared: allowShared, expected: reviewedNote()))
     case "append_to_note":
-        return try result(writer.appendMarkdown(ref(), markdown: string("body")!, allowShared: allowShared))
+        return try result(writer.appendMarkdown(ref(), markdown: string("body")!, allowShared: allowShared, expected: reviewedNote()))
     case "prepend_to_note":
-        return try result(writer.prependMarkdown(ref(), markdown: string("body")!, allowShared: allowShared))
+        return try result(writer.prependMarkdown(ref(), markdown: string("body")!, allowShared: allowShared, expected: reviewedNote()))
     case "insert_under_heading":
-        return try result(writer.insertMarkdown(ref(), underHeading: string("heading")!, markdown: string("body")!, allowShared: allowShared))
+        return try result(writer.insertMarkdown(ref(), underHeading: string("heading")!, markdown: string("body")!,
+                                                 allowShared: allowShared, expected: reviewedNote()))
     case "replace_section":
-        return try result(writer.replaceSection(ref(), heading: string("heading")!, markdown: string("body")!, allowShared: allowShared))
+        return try result(writer.replaceSection(ref(), heading: string("heading")!, markdown: string("body")!,
+                                                 allowShared: allowShared, expected: reviewedNote()))
     case "replace_text":
-        return try result(writer.replaceText(ref(), find: string("find")!, replacement: string("replacement")!, allowShared: allowShared))
+        return try result(writer.replaceText(ref(), find: string("find")!, replacement: string("replacement")!,
+                                              allowShared: allowShared, expected: reviewedNote()))
     case "attach_pasteboard":
         let value = try writer.insertFrozenFile(ref(), frozen: frozenPasteboardInput(), position: integer("position"), imageView: string("view"), allowShared: allowShared)
         return try MCPNativeResult(result: value.write.writeResult, operationID: value.write.operationID, value: value)
@@ -737,8 +780,8 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
         let value = try writer.createDrawingNote(title: string("title")!, folder: string("folder"), drawing: drawing(), allowShared: allowShared)
         return try MCPNativeResult(result: value.write.writeResult, operationID: value.write.operationID, value: value)
     case "drawing_export":
-        let stableID = try reader.summary(ref()).id.uuid
-        let attachments = try writer.paperDrawings(stableID, attachmentID: string("attachment_id"))
+        let reference = try reader.summary(ref()).id.reference
+        let attachments = try writer.paperDrawings(reference, attachmentID: string("attachment_id"))
         let drawings = attachments.flatMap(\.drawings)
         let format = string("format") ?? "svg"
         let data: String
@@ -761,6 +804,13 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
             format: format, mediaType: mediaType, encoding: encoding, data: data,
             strokeCount: drawings.reduce(0) { $0 + $1.strokes.count }, attachments: summaries
         ))
+    case "attach_upload":
+        guard let frozen = arguments["_frozen"] as? FrozenAttachmentInput else {
+            throw NotesError("invalid_attachment_data", "The upload has not been verified.")
+        }
+        let value = try writer.insertFrozenFile(ref(), frozen: frozen, position: integer("position"), imageView: string("view"),
+                                                allowShared: allowShared, expected: reviewedNote())
+        return try MCPNativeResult(result: value.write.writeResult, operationID: value.write.operationID, value: value)
     case "attach_file":
         let value = try writer.insertFile(ref(), file: URL(fileURLWithPath: string("path")!), position: integer("position"), imageView: string("view"), allowShared: (boolean("allow_shared") ?? false))
         return try MCPNativeResult(result: value.write.writeResult, operationID: value.write.operationID, value: value)
@@ -900,7 +950,11 @@ private func mcpNativeCall(_ tool: String, _ arguments: [String: Any], reader: a
             expectedModified: arguments["_expected_modified"] as? Date,
             allowShared: allowShared
         ))
-    case "move_folder": return try result(writer.moveFolder(ref(), parent: string("parent"), allowShared: (boolean("allow_shared") ?? false)))
+    case "move_folder":
+        guard let accountID = string("account"), !accountID.isEmpty else {
+            throw NotesError("stale_folder", "The folder move needs a verified account.")
+        }
+        return try result(writer.moveFolder(ref(), parent: string("parent"), expectedAccountID: accountID, allowShared: allowShared))
     default: throw NotesError("unknown_tool", "Unknown native MCP tool.")
     }
 }
@@ -917,17 +971,19 @@ struct MCPInstall: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "install", abstract: "Connect notescli to an MCP client.", discussion: "The agent skill is in skills/notescli/SKILL.md and is included by the Notes CLI Claude and Codex plugins.")
     @Option(help: "Client: claude-code, claude-desktop, codex, cursor, vscode, tailscale, or all.") var client: MCPClient = .all
     @OptionGroup var options: GlobalOptions
-    @Flag(help: "Compatibility flag; native tools are enabled by default for write-enabled clients.")
-    var allowNative = false
+    @OptionGroup var toolOptions: MCPToolOptions
+    private var mode: MCPToolMode { toolOptions.mode }
+    @Flag(help: "Connect only the local apps found on this Mac.") var detected = false
     @Option(help: "Hard ceiling of comma-separated folder trees for Tailscale writes.")
     var writeFolders: String?
 
     private var resolvedReadOnly: Bool { options.readOnly || CommandLine.arguments.contains("--read-only") }
     private var resolvedAllowNative: Bool {
-        allowNative || CommandLine.arguments.contains("--allow-native") || !resolvedReadOnly
+        toolOptions.allowNative || !resolvedReadOnly
     }
 
     func validate() throws {
+        if detected && client != .all { throw ValidationError("Use --detected without a specific --client.") }
         if resolvedReadOnly && resolvedAllowNative {
             throw ValidationError("--read-only cannot be combined with --allow-native.")
         }
@@ -942,11 +998,14 @@ struct MCPInstall: ParsableCommand {
     }
 
     func run() throws {
+        guard options.backendName == "default" else {
+            throw NotesError("invalid_backend", "Installing app connections requires the default Notes backend. To try sample notes, run notescli --backend fake mcp.")
+        }
         if client == .tailscale {
             let config = try TailscaleMCP.install(executable: MCPConfiguration.executable,
                                                   readOnly: resolvedReadOnly, allowNative: resolvedAllowNative,
-                                                  writeFolders: writeFolders)
-            try InstallManifest.recordMCPClient(.tailscale, readOnly: resolvedReadOnly, allowNative: resolvedAllowNative)
+                                                  writeFolders: writeFolders, mode: mode)
+            try InstallManifest.recordMCPClient(.tailscale, readOnly: resolvedReadOnly, allowNative: resolvedAllowNative, mode: mode.rawValue)
             try InstallManifest.recordFile(MCPHTTPPaths.config, category: .config)
             try InstallManifest.recordFile(MCPHTTPPaths.launchAgent, category: .runtime)
             try InstallManifest.recordFile(MCPHTTPPaths.log, category: .runtime)
@@ -959,16 +1018,26 @@ struct MCPInstall: ParsableCommand {
             return
         }
         try MCPConfiguration.apply(client: client) { selected in
-            if MCPConfiguration.status(selected) == "installed", try !InstallManifest.ownsMCPClient(selected) {
-                return "skipped existing entry (not owned by Notes CLI)"
+            if detected && !MCPConfiguration.isAvailable(selected) { return "skipped (not found)" }
+            if selected == .claudeCode, ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]?.isEmpty == false {
+                // The ownership record only covers the default profile. Even a
+                // status lookup would run Claude with the other profile here.
+                return "skipped (custom Claude Code profile)"
             }
-            let result = try MCPConfiguration.install(selected, readOnly: resolvedReadOnly, allowNative: resolvedAllowNative)
+            let existing = try MCPConfiguration.currentOwnership(selected)
+            if existing != nil || MCPConfiguration.status(selected) == "installed" {
+                guard let expected = try InstallManifest.mcpClientRecord(selected)?.entry else {
+                    return "skipped existing entry (not owned by Notes CLI)"
+                }
+                guard existing == expected else { return "skipped existing entry (changed since installation)" }
+            }
+            let result = try MCPConfiguration.install(selected, readOnly: resolvedReadOnly, allowNative: resolvedAllowNative, mode: mode)
             if !result.hasPrefix("skipped") {
                 guard let entry = try MCPConfiguration.currentOwnership(selected) else {
                     throw NotesError("mcp_entry_missing", "The \(selected.label) entry could not be verified after installation.")
                 }
                 try InstallManifest.recordMCPClient(selected, readOnly: resolvedReadOnly,
-                                                    allowNative: resolvedAllowNative, entry: entry)
+                                                    allowNative: resolvedAllowNative, entry: entry, mode: mode.rawValue)
             }
             return result
         }
@@ -994,83 +1063,54 @@ struct MCPUninstall: ParsableCommand {
 
     static func execute(client: MCPClient, options: GlobalOptions, dryRun: Bool, keepConfig: Bool,
                         scope: Scope = .mcpClients) throws {
-        let editorLogin = EditorLogin.local
-        let editorEnabled = scope == .fullProduct ? try editorLogin.isEnabled() : false
-        let selectedClients = client == .all ? MCPClient.installable : [client]
-        var actions: [UninstallAction] = []
-        for selected in selectedClients {
-            guard let record = try InstallManifest.mcpClientRecord(selected) else {
-                if client == .all {
-                    actions.append(UninstallAction(kind: "mcp_client", target: selected.rawValue, status: "not_recorded"))
-                    continue
-                }
-                throw NotesError("uninstall_not_owned", "Refusing to remove the \(selected.label) entry because Notes CLI did not record owning it.")
-            }
-            if dryRun {
-                if selected != .tailscale {
-                    do {
-                        guard let expected = record.entry else {
-                            throw NotesError("uninstall_ownership_unknown", "The legacy install record has no exact ownership data. Reinstall it first.")
-                        }
-                        try MCPConfiguration.verifyOwnership(selected, expected: expected)
-                    } catch {
-                        if client == .all {
-                            actions.append(UninstallAction(kind: "mcp_client", target: selected.rawValue,
-                                                           status: "would_keep_modified"))
-                            continue
-                        }
-                        throw error
-                    }
-                }
-                actions.append(UninstallAction(kind: "mcp_client", target: selected.rawValue, status: "would_remove"))
-                if selected == .tailscale, scope == .mcpClients {
-                    let ownedPaths = Set([MCPHTTPPaths.config.path, MCPHTTPPaths.launchAgent.path, MCPHTTPPaths.log.path])
-                    for file in try InstallManifest.filesToRemove(keepConfig: keepConfig)
-                        where ownedPaths.contains(file.path) {
-                        actions.append(UninstallAction(kind: "file", target: file.path, status: "would_remove"))
-                    }
-                }
-            } else {
-                let result: String
-                if selected == .tailscale {
-                    result = try TailscaleMCP.uninstall(keepConfig: keepConfig)
-                    let ownedPaths = Set([MCPHTTPPaths.config.path, MCPHTTPPaths.launchAgent.path, MCPHTTPPaths.log.path])
-                    for file in try InstallManifest.filesToRemove(keepConfig: keepConfig)
-                        where ownedPaths.contains(file.path) {
-                        try InstallManifest.removeRecordedFile(file)
-                    }
-                } else {
-                    do {
-                        guard let expected = record.entry else {
-                            throw NotesError("uninstall_ownership_unknown", "The legacy install record has no exact ownership data. Reinstall it first.")
-                        }
-                        result = try MCPConfiguration.uninstall(selected, expectedOwnership: expected)
-                    } catch {
-                        if client == .all {
-                            actions.append(UninstallAction(kind: "mcp_client", target: selected.rawValue,
-                                                           status: "kept_modified"))
-                            continue
-                        }
-                        throw error
-                    }
-                }
-                try InstallManifest.removeMCPClient(selected)
-                actions.append(UninstallAction(kind: "mcp_client", target: selected.rawValue, status: result))
-            }
-        }
+        try options.requireDefaultBackend()
+        let actions = try removal(client: client, dryRun: dryRun, keepConfig: keepConfig, scope: scope)
+        if options.json { try Output.json(actions) }
+        else { Output.table(["KIND", "TARGET", "STATUS"], actions.map { [$0.kind, $0.target, $0.status] }) }
+    }
+
+    static func removal(client: MCPClient, dryRun: Bool, keepConfig: Bool, scope: Scope) throws -> [SetupRemoval] {
+        // Verify the same app, editor and service files for preview and removal,
+        // before disconnecting any clients. The host checks again at removal.
+        let legacyAgent = scope == .fullProduct ? try LegacyHostAgent.installed() : nil
         if scope == .fullProduct {
-            let installedApps = HostInstallation.installedApps
-            if !installedApps.isEmpty {
-                guard installedApps.allSatisfy(HostInstallation.validSignature) else {
-                    throw NotesError("uninstall_not_owned", "Refusing to remove a Notes CLI app that is not signed by the expected developer team.")
+            try HostInstallation.requireAccountHome()
+            // Reject a bad path before disconnecting apps or stopping the host.
+            _ = try InstallManifest.filesToRemove(keepConfig: keepConfig)
+        }
+        let installedApps = scope == .fullProduct ? HostInstallation.installedApps : []
+        guard installedApps.allSatisfy(HostInstallation.validSignature) else {
+            throw NotesError("uninstall_not_owned", "Refusing to remove a Notes CLI app that is not signed by the expected developer team.")
+        }
+        // A fresh install may be waiting for approval, with no socket or setup record yet.
+        let service = installedApps.isEmpty ? HostAppService.State.notFound : try HostAppService.invoke(.status)
+        let editorLogin = HostInstallation.editorForUninstall(installedApps)
+        let editorEnabled = scope == .fullProduct ? try editorLogin.isEnabled() : false
+        var actions = try clientRemovals(client: client, dryRun: dryRun, tailscale: {
+            let result = dryRun ? "would_remove" : try TailscaleMCP.uninstall(keepConfig: keepConfig)
+            var items = [UninstallAction(kind: "mcp_client", target: MCPClient.tailscale.rawValue, status: result)]
+            // Full review lists these files with the rest of the manifest below.
+            if !dryRun || scope == .mcpClients {
+                let ownedPaths = Set([MCPHTTPPaths.config.path, MCPHTTPPaths.launchAgent.path, MCPHTTPPaths.log.path])
+                for file in try InstallManifest.filesToRemove(keepConfig: keepConfig) where ownedPaths.contains(file.path) {
+                    if !dryRun { try InstallManifest.removeRecordedFile(file) }
+                    items.append(UninstallAction(kind: "file", target: file.path, status: dryRun ? "would_remove" : "removed"))
                 }
+            }
+            return items
+        })
+        if scope == .fullProduct {
+            let removeHost = !installedApps.isEmpty || legacyAgent != nil
+            if removeHost {
+                if let action = SetupRemoval.backgroundService(service, dryRun: dryRun) { actions.append(action) }
                 if dryRun {
                     for app in installedApps {
                         actions.append(UninstallAction(kind: "app", target: app.path,
                             status: app == CapabilityHostPaths.sharedApp ? "kept_shared" : "would_remove"))
                     }
-                    actions.append(UninstallAction(kind: "launch_agent", target: CapabilityHostPaths.launchAgent.path, status: "would_remove"))
-                    actions.append(UninstallAction(kind: "socket", target: CapabilityHostPaths.socket.path, status: "would_remove"))
+                    if FileManager.default.fileExists(atPath: CapabilityHostPaths.socket.path) {
+                        actions.append(UninstallAction(kind: "socket", target: CapabilityHostPaths.socket.path, status: "would_remove"))
+                    }
                 } else {
                     try HostInstallation.uninstall(reportSharedApp: false)
                     for app in installedApps {
@@ -1078,9 +1118,13 @@ struct MCPUninstall: ParsableCommand {
                             status: app == CapabilityHostPaths.sharedApp ? "kept_shared" : "removed"))
                     }
                 }
+                if let legacyAgent {
+                    actions.append(UninstallAction(kind: "launch_agent", target: legacyAgent.plist.path,
+                                                   status: dryRun ? "would_remove" : "removed"))
+                }
             }
             if editorEnabled {
-                if !dryRun && installedApps.isEmpty { try editorLogin.disable() }
+                if !dryRun && !removeHost { try editorLogin.disable() }
                 actions.append(UninstallAction(kind: "launch_agent", target: editorLogin.plist.path,
                                                status: dryRun ? "would_remove" : "removed"))
             }
@@ -1094,10 +1138,54 @@ struct MCPUninstall: ParsableCommand {
             }
         }
         if !dryRun { try InstallManifest.removeManifestIfEmpty(keepConfig: keepConfig) }
-        if options.json { try Output.json(actions) }
-        else {
-            Output.table(["KIND", "TARGET", "STATUS"], actions.map { [$0.kind, $0.target, $0.status] })
+        return actions
+    }
+
+    static func clientRemovals(client: MCPClient, dryRun: Bool,
+                               environment: [String: String] = ProcessInfo.processInfo.environment,
+                               runClaude: (([String]) throws -> Int32)? = nil,
+                               tailscale: () throws -> [SetupRemoval]) throws -> [SetupRemoval] {
+        let manifest = InstallManifest.url(in: MCPConfiguration.homeDirectory(in: environment))
+        let selectedClients = client == .all ? MCPClient.installable : [client]
+        var actions: [SetupRemoval] = []
+        for selected in selectedClients {
+            func action(_ status: String) -> SetupRemoval {
+                SetupRemoval(kind: "mcp_client", target: selected.rawValue, status: status)
+            }
+            guard let record = try InstallManifest.mcpClientRecord(selected, at: manifest) else {
+                guard client == .all else {
+                    throw NotesError("uninstall_not_owned", "Refusing to remove the \(selected.label) entry because Notes CLI did not record owning it.")
+                }
+                actions.append(action("not_recorded"))
+                continue
+            }
+            if selected == .tailscale {
+                actions += try tailscale()
+            } else {
+                do {
+                    let status = try MCPConfiguration.uninstall(selected, expectedOwnership: record.entry, dryRun: dryRun,
+                                                                environment: environment, runClaude: runClaude)
+                    actions.append(action(status))
+                } catch let error as NotesError {
+                    guard client == .all else { throw error }
+                    // Only deliberate ownership refusals are safe to skip. An operational
+                    // failure must stop before removing the host or any remaining records.
+                    switch error.code {
+                    case "uninstall_entry_modified": actions.append(action(dryRun ? "would_keep_modified" : "kept_modified"))
+                    case "uninstall_custom_profile": actions.append(action(dryRun ? "would_keep_custom_profile" : "kept_custom_profile"))
+                    case "uninstall_ownership_unknown": actions.append(action(dryRun ? "would_keep_unverified" : "kept_unverified"))
+                    default: throw error
+                    }
+                    continue
+                } catch {
+                    let operation = dryRun ? "check" : "disconnect"
+                    throw NotesError("uninstall_client_failed", "Couldn’t \(operation) \(selected.label). \(error.localizedDescription)",
+                                     hint: "Check the app’s settings and review removal again.")
+                }
+            }
+            if !dryRun { try InstallManifest.removeMCPClient(record, at: manifest) }
         }
+        return actions
     }
 }
 
@@ -1113,11 +1201,7 @@ struct UninstallCommand: ParsableCommand {
     }
 }
 
-private struct UninstallAction: Codable {
-    var kind: String
-    var target: String
-    var status: String
-}
+private typealias UninstallAction = SetupRemoval
 
 struct MCPStatus: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "status", abstract: "Show MCP client connections.")
@@ -1125,6 +1209,7 @@ struct MCPStatus: ParsableCommand {
     @Option(help: "Client: claude-code, claude-desktop, codex, cursor, vscode, tailscale, or all.") var client: MCPClient = .all
 
     func run() throws {
+        try options.requireDefaultBackend()
         let clients = client == .all ? MCPClient.installable : [client]
         let reports = clients.map { selected -> MCPClientStatusReport in
             if selected == .tailscale {
@@ -1139,15 +1224,25 @@ struct MCPStatus: ParsableCommand {
                                              configured: configured, running: running, mounted: mounted,
                                              endpoint: status["endpoint"] as? String,
                                              readOnly: status["read_only"] as? Bool,
-                                             writeFolders: status["write_folders"] as? String)
+                                             writeFolders: status["write_folders"] as? String, mode: status["mode"] as? String)
             }
             let status = MCPConfiguration.status(selected)
+            let recorded = try? InstallManifest.mcpClientRecord(selected)
+            let current = try? MCPConfiguration.currentOwnership(selected)
+            let verified = current != nil && current == recorded?.entry
             return MCPClientStatusReport(client: selected.rawValue, label: selected.label,
                                          available: MCPConfiguration.isAvailable(selected),
-                                         connected: status == "installed", status: status)
+                                         connected: status == "installed", status: status,
+                                         readOnly: verified ? recorded?.readOnly : nil,
+                                         mode: verified ? recorded?.mode ?? "advanced" : nil)
         }
         if options.json { try Output.json(reports) }
-        else { Output.table(["CLIENT", "STATUS"], reports.map { [$0.label, $0.status] }) }
+        else {
+            Output.table(["CLIENT", "STATUS", "TOOLS", "ACCESS"], reports.map { report in
+                let access = report.configured == false ? nil : report.readOnly
+                return [report.label, report.status, report.mode ?? "", access.map { $0 ? "read only" : "read and write" } ?? ""]
+            })
+        }
     }
 }
 
@@ -1163,9 +1258,10 @@ private struct MCPClientStatusReport: Codable {
     var endpoint: String?
     var readOnly: Bool?
     var writeFolders: String?
+    var mode: String?
 
     private enum CodingKeys: String, CodingKey {
-        case client, label, available, connected, status, configured, running, mounted, endpoint
+        case client, label, available, connected, status, configured, running, mounted, endpoint, mode
         case readOnly = "read_only"
         case writeFolders = "write_folders"
     }
@@ -1175,16 +1271,37 @@ struct Setup: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "onboard", abstract: "Resume Notes CLI setup and report readiness.", aliases: ["setup"])
     @OptionGroup var options: GlobalOptions
     @Flag(help: "Report setup state without changing files or requesting permissions.") var checkOnly = false
-    @Flag(help: "Check access without opening Finder or System Settings.") var skipPermissionGuide = false
+    @Flag(help: "Skip the setup window, editor offer and permission instructions.") var skipPermissionGuide = false
+    @Flag(help: "Open Notes CLI Setup and app connections. Use --backend fake for an isolated preview.") var window = false
+
+    func validate() throws {
+        guard ["default", "fake"].contains(options.backendName) else {
+            throw ValidationError("Use --backend default or --backend fake.")
+        }
+        guard window else { return }
+        guard !checkOnly, !skipPermissionGuide, !options.json else {
+            throw ValidationError("Use --window without --check-only, --skip-permission-guide or --json.")
+        }
+    }
 
     func run() throws {
+        if window {
+            guard Thread.isMainThread, OnboardingInteraction.isLocal(ProcessInfo.processInfo.environment) else {
+                throw ValidationError("Open the setup window in a local Mac desktop session.")
+            }
+            let preview = options.backendName == "fake"
+            if !preview { try SetupOperations.verifyLauncher() }
+            let readOnly = options.readOnly
+            _ = try MainActor.assumeIsolated { try SetupWindow.run(preview: preview, readOnly: readOnly) }
+            return
+        }
         let report = try Onboarding.run(options: options, checkOnly: checkOnly, skipPermissionGuide: skipPermissionGuide)
         if options.json {
             try Output.json(report)
-        } else if checkOnly || skipPermissionGuide || (!report.complete && !report.needsFullDiskAccess) {
+        } else if checkOnly || skipPermissionGuide || (!report.complete && !report.needsNotesAccess) {
             Output.table(["STEP", "STATUS", "REQUIRED"], report.steps.map { [$0.id, $0.status, $0.required ? "yes" : "no"] })
         } else if report.complete {
-            print("Notes CLI is ready. Try 'notescli list'.")
+            print(options.backendName == "fake" ? "Sample library ready. Try 'notescli list --backend fake'." : "Notes CLI is ready. Try 'notescli list'.")
         }
     }
 }
@@ -1195,15 +1312,21 @@ enum PermissionScope: String, ExpressibleByArgument {
 
 struct Permissions: ParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Open Full Disk Access and request Notes Automation, Camera, and Speech Recognition access.")
+    @OptionGroup var options: GlobalOptions
     @Option(help: "Request only automation, camera, or speech access.") var only: PermissionScope?
-    func run() throws { try PermissionGuide.run(only: only) }
+    func run() throws {
+        try options.requireDefaultBackend()
+        try PermissionGuide.run(only: only)
+    }
 }
 
 enum MCPConfiguration {
     private static var fileManager: FileManager { .default }
 
-    static var home: URL {
-        let path = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+    static var home: URL { homeDirectory(in: ProcessInfo.processInfo.environment) }
+
+    static func homeDirectory(in environment: [String: String]) -> URL {
+        let path = environment["HOME"] ?? NSHomeDirectory()
         return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     }
 
@@ -1254,69 +1377,84 @@ enum MCPConfiguration {
         }
     }
 
-    static func install(_ client: MCPClient, readOnly: Bool, allowNative: Bool) throws -> String {
+    static func install(_ client: MCPClient, readOnly: Bool, allowNative: Bool, mode: MCPToolMode = .advanced) throws -> String {
         switch client {
-        case .claudeCode: return try installClaudeCode(readOnly: readOnly, allowNative: allowNative)
+        case .claudeCode: return try installClaudeCode(readOnly: readOnly, allowNative: allowNative, mode: mode)
         case .claudeDesktop:
             return try installJSON(
                 at: home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"),
-                serversKey: "mcpServers", readOnly: readOnly, allowNative: allowNative, includeType: false
+                serversKey: "mcpServers", readOnly: readOnly, allowNative: allowNative, includeType: false, mode: mode
             )
-        case .codex: return try installCodex(readOnly: readOnly, allowNative: allowNative)
+        case .codex:
+            return try CodexConfig(at: codexPath).install(expected: InstallManifest.mcpClientRecord(.codex)?.entry,
+                                                          readOnly: readOnly, allowNative: allowNative, mode: mode)
         case .cursor:
-            return try installJSON(at: home.appendingPathComponent(".cursor/mcp.json"), serversKey: "mcpServers", readOnly: readOnly, allowNative: allowNative, includeType: false)
+            return try installJSON(at: home.appendingPathComponent(".cursor/mcp.json"), serversKey: "mcpServers", readOnly: readOnly, allowNative: allowNative, includeType: false, mode: mode)
         case .vscode:
             return try installJSON(
                 at: home.appendingPathComponent("Library/Application Support/Code/User/mcp.json"),
-                serversKey: "servers", readOnly: readOnly, allowNative: allowNative, includeType: true
+                serversKey: "servers", readOnly: readOnly, allowNative: allowNative, includeType: true, mode: mode
             )
         case .tailscale, .all: preconditionFailure("Expand managed clients before installing")
         }
     }
 
-    static func uninstall(_ client: MCPClient, expectedOwnership: MCPEntryOwnership) throws -> String {
-        try verifyOwnership(client, expected: expectedOwnership)
+    static func uninstall(_ client: MCPClient, expectedOwnership: MCPEntryOwnership?, dryRun: Bool = false,
+                          environment: [String: String] = ProcessInfo.processInfo.environment,
+                          runClaude: (([String]) throws -> Int32)? = nil) throws -> String {
+        // Claude follows this override, but the manifest can only attest to the default profile.
+        if client == .claudeCode, environment["CLAUDE_CONFIG_DIR"]?.isEmpty == false {
+            throw NotesError("uninstall_custom_profile", "Claude Code uses a custom profile. Unset CLAUDE_CONFIG_DIR to remove the default profile’s connection.")
+        }
+        guard let expectedOwnership else {
+            throw NotesError("uninstall_ownership_unknown", "The older install record can’t confirm which entry Notes CLI added. Check the connection in \(client.label).")
+        }
+        let home = homeDirectory(in: environment)
+        guard let current = try currentOwnership(client, home: home) else { return "already_absent" }
+        try verifyOwnership(client, current: current, expected: expectedOwnership)
+        if client == .claudeCode {
+            try uninstallClaudeCode(at: home.appendingPathComponent(".claude.json"), expected: expectedOwnership,
+                                    dryRun: dryRun, environment: environment, runClaude: runClaude)
+        } else if !dryRun {
+            if client == .codex {
+                _ = try CodexConfig(at: home.appendingPathComponent(".codex/config.toml")).uninstall(expected: expectedOwnership)
+            } else {
+                let (path, key) = jsonSettings(client, home: home)
+                try uninstallJSON(client, at: path, serversKey: key, expected: expectedOwnership)
+            }
+        }
+        if dryRun { return "would_remove" }
+        guard try currentOwnership(client, home: home) == nil else {
+            throw NotesError("client_disconnect_failed", "Couldn’t confirm that \(client.label) disconnected. Check its settings and try again.")
+        }
+        return "removed"
+    }
+
+    private static func jsonSettings(_ client: MCPClient, home: URL) -> (URL, String) {
         switch client {
-        case .claudeCode: return try uninstallClaudeCode()
+        case .claudeCode: return (home.appendingPathComponent(".claude.json"), "mcpServers")
         case .claudeDesktop:
-            return try uninstallJSON(at: home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"), serversKey: "mcpServers")
-        case .codex: return try uninstallCodex()
-        case .cursor: return try uninstallJSON(at: home.appendingPathComponent(".cursor/mcp.json"), serversKey: "mcpServers")
-        case .vscode:
-            return try uninstallJSON(at: home.appendingPathComponent("Library/Application Support/Code/User/mcp.json"), serversKey: "servers")
-        case .tailscale, .all: preconditionFailure("Expand managed clients before uninstalling")
+            return (home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"), "mcpServers")
+        case .cursor: return (home.appendingPathComponent(".cursor/mcp.json"), "mcpServers")
+        case .vscode: return (home.appendingPathComponent("Library/Application Support/Code/User/mcp.json"), "servers")
+        case .codex, .tailscale, .all: preconditionFailure("Expected a JSON client")
         }
     }
 
-    static func currentOwnership(_ client: MCPClient) throws -> MCPEntryOwnership? {
+    static func currentOwnership(_ client: MCPClient, home: URL = MCPConfiguration.home) throws -> MCPEntryOwnership? {
         switch client {
-        case .claudeCode:
-            return try jsonOwnership(at: home.appendingPathComponent(".claude.json"), serversKey: "mcpServers")
-        case .claudeDesktop:
-            return try jsonOwnership(
-                at: home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"),
-                serversKey: "mcpServers"
-            )
-        case .codex:
-            let path = home.appendingPathComponent(".codex/config.toml")
-            guard fileManager.fileExists(atPath: path.path) else { return nil }
-            let text = try String(contentsOf: path, encoding: .utf8)
-            guard let section = tomlSection("mcp_servers.notescli", in: text) else { return nil }
-            return MCPEntryOwnership(format: "toml-section", canonicalValue: section)
-        case .cursor:
-            return try jsonOwnership(at: home.appendingPathComponent(".cursor/mcp.json"), serversKey: "mcpServers")
-        case .vscode:
-            return try jsonOwnership(
-                at: home.appendingPathComponent("Library/Application Support/Code/User/mcp.json"),
-                serversKey: "servers"
-            )
-        case .tailscale, .all:
-            return nil
+        case .codex: return try CodexConfig(at: home.appendingPathComponent(".codex/config.toml")).ownership
+        case .tailscale, .all: return nil
+        default:
+            let (path, key) = jsonSettings(client, home: home)
+            return try jsonOwnership(in: readJSON(at: path), at: path, serversKey: key)
         }
     }
 
-    static func verifyOwnership(_ client: MCPClient, expected: MCPEntryOwnership) throws {
-        let current = try currentOwnership(client)
+    private static func verifyOwnership(_ client: MCPClient, current: MCPEntryOwnership?, expected: MCPEntryOwnership) throws {
+        guard let current else {
+            throw NotesError("removal_changed", "The \(client.label) entry disappeared during removal. Review the connections again.")
+        }
         guard current == expected else {
             throw NotesError("uninstall_entry_modified", "Refusing to remove the \(client.label) entry because it no longer exactly matches the entry Notes CLI installed.")
         }
@@ -1331,9 +1469,8 @@ enum MCPConfiguration {
         case .claudeDesktop:
             return jsonStatus(at: home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"), serversKey: "mcpServers")
         case .codex:
-            let path = home.appendingPathComponent(".codex/config.toml")
-            guard let text = try? String(contentsOf: path, encoding: .utf8) else { return "not installed" }
-            return text.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.trimmingCharacters(in: .whitespaces) == "[mcp_servers.notescli]" } ? "installed" : "not installed"
+            do { return try currentOwnership(.codex) == nil ? "not installed" : "installed" }
+            catch { return "cannot verify settings" }
         case .cursor: return jsonStatus(at: home.appendingPathComponent(".cursor/mcp.json"), serversKey: "mcpServers")
         case .vscode: return jsonStatus(at: home.appendingPathComponent("Library/Application Support/Code/User/mcp.json"), serversKey: "servers")
         case .tailscale: return (TailscaleMCP.endpointStatus()["configured"] as? Bool == true) ? "installed" : "not installed"
@@ -1341,17 +1478,17 @@ enum MCPConfiguration {
         }
     }
 
-    private static func arguments(readOnly: Bool, allowNative: Bool) -> [String] {
-        ["mcp"] + (readOnly ? ["--read-only"] : []) + (allowNative ? ["--allow-native"] : [])
+    private static func arguments(readOnly: Bool, allowNative: Bool, mode: MCPToolMode) -> [String] {
+        ["mcp"] + (readOnly ? ["--read-only"] : []) + (allowNative ? ["--allow-native"] : []) + (mode == .advanced ? [] : ["--mode", mode.rawValue])
     }
 
-    private static func installJSON(at path: URL, serversKey: String, readOnly: Bool, allowNative: Bool, includeType: Bool) throws -> String {
+    private static func installJSON(at path: URL, serversKey: String, readOnly: Bool, allowNative: Bool, includeType: Bool, mode: MCPToolMode) throws -> String {
         var root = try readJSON(at: path)
         if let value = root[serversKey], !(value is [String: Any]) {
             throw NotesError("invalid_client_config", "\(path.path): \(serversKey) must be an object.")
         }
         var servers = root[serversKey] as? [String: Any] ?? [:]
-        var entry: [String: Any] = ["command": executable, "args": arguments(readOnly: readOnly, allowNative: allowNative)]
+        var entry: [String: Any] = ["command": executable, "args": arguments(readOnly: readOnly, allowNative: allowNative, mode: mode)]
         if includeType { entry["type"] = "stdio" }
         servers["notescli"] = entry
         root[serversKey] = servers
@@ -1359,29 +1496,33 @@ enum MCPConfiguration {
         return try write(data, to: path)
     }
 
-    private static func uninstallJSON(at path: URL, serversKey: String) throws -> String {
-        guard fileManager.fileExists(atPath: path.path) else { return "not installed" }
+    private static func uninstallJSON(_ client: MCPClient, at path: URL, serversKey: String, expected: MCPEntryOwnership) throws {
         var root = try readJSON(at: path)
-        guard var servers = root[serversKey] as? [String: Any], servers.removeValue(forKey: "notescli") != nil else { return "not installed" }
+        // Compare the same snapshot we edit, even if the file changed after review.
+        try verifyOwnership(client, current: jsonOwnership(in: root, at: path, serversKey: serversKey), expected: expected)
+        var servers = root[serversKey] as? [String: Any] ?? [:]
+        servers.removeValue(forKey: "notescli")
         root[serversKey] = servers
         let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) + Data("\n".utf8)
         _ = try write(data, to: path)
-        return "removed from \(path.path)"
     }
 
     private static func readJSON(at path: URL) throws -> [String: Any] {
-        guard fileManager.fileExists(atPath: path.path) else { return [:] }
-        let data = try Data(contentsOf: path)
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch CocoaError.fileReadNoSuchFile { return [:] }
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NotesError("invalid_client_config", "\(path.path) must contain a JSON object.")
         }
         return root
     }
 
-    private static func jsonOwnership(at path: URL, serversKey: String) throws -> MCPEntryOwnership? {
-        guard fileManager.fileExists(atPath: path.path) else { return nil }
-        let root = try readJSON(at: path)
-        guard let servers = root[serversKey] as? [String: Any], let entry = servers["notescli"] else { return nil }
+    private static func jsonOwnership(in root: [String: Any], at path: URL, serversKey: String) throws -> MCPEntryOwnership? {
+        guard let value = root[serversKey] else { return nil }
+        guard let servers = value as? [String: Any] else {
+            throw NotesError("invalid_client_config", "\(path.path): \(serversKey) must be an object.")
+        }
+        guard let entry = servers["notescli"] else { return nil }
         guard let object = entry as? [String: Any], JSONSerialization.isValidJSONObject(object) else {
             throw NotesError("invalid_client_config", "\(path.path): notescli must be a JSON object.")
         }
@@ -1396,58 +1537,143 @@ enum MCPConfiguration {
         return "installed"
     }
 
-    private static func installCodex(readOnly: Bool, allowNative: Bool) throws -> String {
-        let path = home.appendingPathComponent(".codex/config.toml")
-        let existing = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
-        let base = removingTOMLSection("mcp_servers.notescli", from: existing).trimmingCharacters(in: .whitespacesAndNewlines)
-        var lines = base.isEmpty ? [] : [base, ""]
-        lines += ["[mcp_servers.notescli]", "command = \(tomlString(executable))", "args = \(tomlArray(arguments(readOnly: readOnly, allowNative: allowNative)))"]
-        return try write(Data((lines.joined(separator: "\n") + "\n").utf8), to: path)
-    }
+    private static var codexPath: URL { home.appendingPathComponent(".codex/config.toml") }
 
-    private static func uninstallCodex() throws -> String {
-        let path = home.appendingPathComponent(".codex/config.toml")
-        guard fileManager.fileExists(atPath: path.path) else { return "not installed" }
-        let existing = try String(contentsOf: path, encoding: .utf8)
-        let updated = removingTOMLSection("mcp_servers.notescli", from: existing).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard updated != existing.trimmingCharacters(in: .whitespacesAndNewlines) else { return "not installed" }
-        let output = updated.isEmpty ? "" : updated + "\n"
-        _ = try write(Data(output.utf8), to: path)
-        return "removed from \(path.path)"
-    }
+    struct CodexConfig {
+        private let path: URL
+        private let text: String
+        private let section: Range<String.Index>?
+        private static let ambiguous = NotesError("invalid_client_config", "Cannot safely identify the notescli entry in Codex settings.")
 
-    private static func removingTOMLSection(_ name: String, from text: String) -> String {
-        var output: [String] = []
-        var skipping = false
-        for line in text.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-                if trimmed == "[\(name)]" { skipping = true; continue }
-                skipping = false
-            }
-            if !skipping { output.append(line) }
+        init(at path: URL) throws {
+            self.path = path
+            do { text = try String(contentsOf: path, encoding: .utf8) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { text = "" }
+            section = try Self.findSection(in: text)
         }
-        while output.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { output.removeLast() }
-        return output.joined(separator: "\n")
-    }
 
-    private static func tomlSection(_ name: String, in text: String) -> String? {
-        var output: [String] = []
-        var collecting = false
-        for line in text.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-                if trimmed == "[\(name)]" {
-                    collecting = true
-                    output = [line]
-                    continue
+        var ownership: MCPEntryOwnership? {
+            section.map { MCPEntryOwnership(format: "toml-section", canonicalValue: String(text[$0])) }
+        }
+
+        func install(expected: MCPEntryOwnership?, readOnly: Bool, allowNative: Bool, mode: MCPToolMode) throws -> String {
+            let newline = text.contains("\r\n") ? "\r\n" : "\n"
+            let args = arguments(readOnly: readOnly, allowNative: allowNative, mode: mode)
+            let entry = ["[mcp_servers.notescli]", "command = \(tomlString(executable))", "args = \(tomlArray(args))"].joined(separator: newline)
+            var updated = text
+            if let section {
+                guard ownership == expected else { return "skipped existing entry (not owned or changed since installation)" }
+                updated.replaceSubrange(section, with: entry)
+            } else if text.isEmpty || text.last == "\n" || text.last == "\r\n" {
+                updated += entry + newline
+            } else {
+                updated += newline + entry
+            }
+            return try write(Data(updated.utf8), to: path)
+        }
+
+        func uninstall(expected: MCPEntryOwnership) throws -> String {
+            guard let section else {
+                throw NotesError("removal_changed", "The Codex entry disappeared during removal. Review the connections again.")
+            }
+            try verifyOwnership(.codex, current: ownership, expected: expected)
+            var updated = text
+            // Remove the one line break added on install, preserving the original end of file.
+            if section.upperBound < text.endIndex {
+                updated.removeSubrange(section.lowerBound...section.upperBound)
+            } else if section.lowerBound > text.startIndex {
+                updated.removeSubrange(text.index(before: section.lowerBound)..<text.endIndex)
+            } else {
+                updated = ""
+            }
+            _ = try write(Data(updated.utf8), to: path)
+            return "removed from \(path.path)"
+        }
+
+        // Resolve key spellings for detection only. Ownership and edits use the original text.
+        private static func findSection(in text: String) throws -> Range<String.Index>? {
+            let target = ["mcp_servers", "notescli"]
+            var table: [String] = []
+            var range: Range<String.Index>?
+            var closing: [Unicode.Scalar] = []
+            var multiline: Unicode.Scalar?
+            for line in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
+                var rest = line.drop(while: { $0 == " " || $0 == "\t" })
+                if multiline == nil && closing.isEmpty {
+                    guard !rest.isEmpty, rest.first != "#" else { continue }
+                    if rest.first == "[" {
+                        let array = rest.hasPrefix("[[")
+                        rest.removeFirst(array ? 2 : 1)
+                        table = try key(in: &rest)
+                        guard rest.hasPrefix(array ? "]]" : "]") else { throw ambiguous }
+                        rest.removeFirst(array ? 2 : 1)
+                        rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+                        guard rest.isEmpty || rest.first == "#" else { throw ambiguous }
+                        if array && table == ["mcp_servers"] { throw ambiguous }
+                        if table.starts(with: target) {
+                            guard table == target, !array, range == nil else { throw ambiguous }
+                            range = line.startIndex..<line.endIndex
+                        }
+                        continue
+                    }
+                    let path = table + (try key(in: &rest))
+                    // An inline parent, dotted definition or subtable cannot be edited as a single section.
+                    guard rest.popFirst() == "=", path != ["mcp_servers"],
+                          table == target || !path.starts(with: target) else { throw ambiguous }
                 }
-                if collecting { break }
+                try scanValue(rest, closing: &closing, multiline: &multiline)
+                if table == target, let start = range?.lowerBound { range = start..<line.endIndex }
             }
-            if collecting { output.append(line) }
+            guard multiline == nil, closing.isEmpty else { throw ambiguous }
+            return range
         }
-        while output.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { output.removeLast() }
-        return output.isEmpty ? nil : output.joined(separator: "\n")
+
+        private static func key(in rest: inout Substring) throws -> [String] {
+            var path: [String] = []
+            while let match = rest.prefixMatch(of: #/[ \t]*([A-Za-z0-9_-]+|'[^']*'|"(?:[^"\\]|\\.)*")[ \t]*/#) {
+                let part = match.1
+                if part.first == "\"" {
+                    guard let decoded = try? JSONDecoder().decode(String.self, from: Data(part.utf8)) else { throw ambiguous }
+                    path.append(decoded)
+                } else {
+                    path.append(part.first == "'" ? String(part.dropFirst().dropLast()) : String(part))
+                }
+                rest = rest[match.range.upperBound...]
+                guard rest.first == "." else { return path }
+                rest.removeFirst()
+            }
+            throw ambiguous
+        }
+
+        // A line inside a string or array can look exactly like a table header.
+        private static func scanValue(_ value: Substring, closing: inout [Unicode.Scalar], multiline: inout Unicode.Scalar?) throws {
+            var rest = value.unicodeScalars[...]
+            var quote = multiline
+            while let ch = rest.popFirst() {
+                if let delimiter = quote {
+                    if ch == "\\" && delimiter == "\"" { _ = rest.popFirst() }
+                    else if ch == delimiter {
+                        if multiline == nil { quote = nil }
+                        else if rest.first == ch && rest.dropFirst().first == ch {
+                            rest = rest.drop(while: { $0 == ch })
+                            multiline = nil
+                            quote = nil
+                        }
+                    }
+                } else if ch == "#" { break }
+                else if ch == "\"" || ch == "'" {
+                    quote = ch
+                    if rest.first == ch && rest.dropFirst().first == ch {
+                        rest.removeFirst(2)
+                        multiline = ch
+                    }
+                } else if ch == "[" || ch == "{" { closing.append(ch == "[" ? "]" : "}") }
+                else if ch == "]" || ch == "}" {
+                    guard closing.popLast() == ch else { throw ambiguous }
+                }
+            }
+            guard quote == multiline else { throw ambiguous }
+        }
     }
 
     private static func tomlString(_ value: String) -> String {
@@ -1460,34 +1686,54 @@ enum MCPConfiguration {
         "[" + values.map(tomlString).joined(separator: ", ") + "]"
     }
 
-    private static func installClaudeCode(readOnly: Bool, allowNative: Bool) throws -> String {
+    private static func installClaudeCode(readOnly: Bool, allowNative: Bool, mode: MCPToolMode) throws -> String {
         guard let claude = findExecutable("claude") else { return "skipped (claude CLI not found)" }
         let current = try? run(claude, ["mcp", "get", "notescli"])
         if let current, current.status == 0, current.output.contains(executable), current.output.contains("mcp"),
+           (mode == .advanced ? !current.output.contains("--mode") : current.output.contains("--mode \(mode.rawValue)")),
            current.output.contains("--read-only") == readOnly, current.output.contains("--allow-native") == allowNative {
             return "already installed"
         }
+        let entry = try currentOwnership(.claudeCode)
+        if let entry, try InstallManifest.mcpClientRecord(.claudeCode)?.entry != entry {
+            return "skipped existing entry (changed since installation)"
+        }
         _ = try backupIfPresent(home.appendingPathComponent(".claude.json"))
-        _ = try? run(claude, ["mcp", "remove", "--scope", "user", "notescli"])
-        let result = try run(claude, ["mcp", "add", "--scope", "user", "notescli", "--", executable] + arguments(readOnly: readOnly, allowNative: allowNative))
+        if entry != nil {
+            guard try run(claude, ["mcp", "remove", "--scope", "user", "notescli"]).status == 0 else {
+                throw NotesError("client_command_failed", "Claude Code couldn’t update the Notes CLI connection.")
+            }
+        }
+        let result = try run(claude, ["mcp", "add", "--scope", "user", "notescli", "--", executable] + arguments(readOnly: readOnly, allowNative: allowNative, mode: mode))
         guard result.status == 0 else { throw NotesError("client_command_failed", result.output) }
         return "installed with claude mcp"
     }
 
-    private static func uninstallClaudeCode() throws -> String {
-        guard let claude = findExecutable("claude") else {
-            throw NotesError("client_command_failed", "Claude Code is not available, so its MCP entry was not removed.")
+    private static func uninstallClaudeCode(at path: URL, expected: MCPEntryOwnership, dryRun: Bool,
+                                            environment: [String: String], runClaude: (([String]) throws -> Int32)?) throws {
+        let command: ([String]) throws -> Int32
+        if let runClaude { command = runClaude }
+        else {
+            guard let claude = findExecutable("claude", environment: environment) else {
+                throw NotesError("client_command_failed", "Claude Code is not available, so its MCP entry cannot be removed.")
+            }
+            // Use exactly the environment whose profile we checked before reading the entry.
+            command = { try run(claude, $0, environment: environment).status }
         }
-        let current = try run(claude, ["mcp", "get", "notescli"])
-        guard current.status == 0 else { return "not installed" }
-        _ = try backupIfPresent(home.appendingPathComponent(".claude.json"))
-        let result = try run(claude, ["mcp", "remove", "--scope", "user", "notescli"])
-        guard result.status == 0 else { throw NotesError("client_command_failed", result.output) }
-        return "removed with claude mcp"
+        guard !dryRun else { return }
+        guard try command(["mcp", "get", "notescli"]) == 0 else {
+            throw NotesError("client_command_failed", "Claude Code couldn’t check the Notes CLI connection. Check Claude Code and try again.")
+        }
+        let current = try jsonOwnership(in: readJSON(at: path), at: path, serversKey: "mcpServers")
+        try verifyOwnership(.claudeCode, current: current, expected: expected)
+        _ = try backupIfPresent(path)
+        guard try command(["mcp", "remove", "--scope", "user", "notescli"]) == 0 else {
+            throw NotesError("client_command_failed", "Claude Code couldn’t remove the Notes CLI connection. Check Claude Code and try again.")
+        }
     }
 
-    private static func findExecutable(_ name: String) -> String? {
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    private static func findExecutable(_ name: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         for directory in path.split(separator: ":") {
             let candidate = URL(fileURLWithPath: String(directory), isDirectory: true).appendingPathComponent(name).path
             if fileManager.isExecutableFile(atPath: candidate) { return candidate }
@@ -1495,16 +1741,17 @@ enum MCPConfiguration {
         return nil
     }
 
-    private static func run(_ executable: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
+    private static func run(_ executable: String, _ arguments: [String], environment: [String: String]? = nil) throws -> (status: Int32, output: String) {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
-        process.waitUntilExit()
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        process.waitUntilExit()
         return (process.terminationStatus, output)
     }
 
@@ -1532,22 +1779,57 @@ enum MCPConfiguration {
 enum PermissionGuide {
     private static let settingsArguments = ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]
     private static let accessibilityArguments = ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
+    static let notesFolder = "~/Library/Group Containers/group.com.apple.notes"
 
-    static func openSettings() -> Bool { open(settingsArguments) }
-
-    static func showEditorAccessibility(interactive: Bool = true) -> Bool? {
-        let app = CapabilityHostPaths.app
-        if interactive, Thread.isMainThread, NotesCLIApplication.supportsEmbeddedEditor(at: app),
-           let result = MainActor.assumeIsolated({
-               PermissionStrip.run(app: app, mode: .accessibility, openSettings: { open(accessibilityArguments) })
-           }) {
-            return result
-        }
-        openEditorAccessibility(app: app)
-        return nil
+    static func supportsFolderSelection(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> Bool {
+        version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
     }
 
-    static func openEditorAccessibility(usesApp: Bool = NotesCLIApplication.supportsEmbeddedEditor(at: CapabilityHostPaths.app),
+    static func openNotesAccess(revealing app: URL?, folderOnly: Bool = supportsFolderSelection(), silent: Bool = false,
+                                launch: ([String]) -> Bool = open, show: (String) -> Void = { print($0) }) {
+        guard folderOnly else {
+            openFullDiskAccess(revealing: app, silent: silent, launch: launch, show: show)
+            return
+        }
+        _ = launch(settingsArguments)
+        guard !silent else { return }
+        if app == nil { show("Install the signed Notes CLI app with 'notescli onboard' before choosing a folder.") }
+        show("In System Settings > Privacy & Security > Full Disk Access, click +.")
+        let target = (app ?? CapabilityHostPaths.sharedApp).path
+        show("Select \(target), then click Choose Folders.")
+        show("Press Shift-Command-G (Go to Folder), paste the path below and select only this folder:")
+        show(notesFolder)
+        show("Then run 'notescli onboard' again to check access.")
+    }
+
+    static func openSettings(accessibility: Bool = false, launch: ([String]) -> Bool = open) -> Bool {
+        launch(accessibility ? accessibilityArguments : settingsArguments)
+    }
+
+    static func usesEditorApp(at app: URL, supports: (URL) -> Bool = NotesCLIApplication.supportsEmbeddedEditor,
+                              verify: (URL) -> Bool = HostInstallation.validSignature) throws -> Bool {
+        guard supports(app) else { return false }
+        guard verify(app) else {
+            throw NotesError("invalid_host_signature", "Couldn’t verify Notes CLI.app. Reinstall the signed app before granting Accessibility access.")
+        }
+        return true
+    }
+
+    static func showEditorAccessibility(interactive: Bool) throws {
+        let app = CapabilityHostPaths.app
+        let usesApp = try usesEditorApp(at: app)
+        if interactive, Thread.isMainThread, usesApp {
+            do {
+                _ = try MainActor.assumeIsolated { try SetupWindow.run(preview: false, readOnly: true, flow: .accessibility) }
+                return
+            } catch let error as NotesError where error.code == "setup_unavailable" {
+                // Keep the text instructions available on a Mac without a desktop.
+            }
+        }
+        openEditorAccessibility(usesApp: usesApp, app: app)
+    }
+
+    static func openEditorAccessibility(usesApp: Bool,
                                         app: URL = CapabilityHostPaths.app,
                                         launch: ([String]) -> Bool = open,
                                         show: (String) -> Void = { print($0) }) {
@@ -1636,22 +1918,9 @@ enum PermissionGuide {
         }
 
         if only == nil {
-            info("Full Disk Access is required for full-fidelity Apple Notes reads.")
-            if ProcessInfo.processInfo.environment["NOTESCLI_HOST_ACTIVE"] == "1" {
-                info("Add Notes CLI.app. Other terminals and agent apps will use its permission.")
-                let reveal = Process()
-                reveal.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                reveal.arguments = ["-R", CapabilityHostPaths.app.path]
-                if (try? reveal.run()) != nil { reveal.waitUntilExit() }
-            } else {
-                info("Add the app that launches notescli, or run 'notescli onboard' to install Notes CLI.")
-            }
-            let settings = Process()
-            settings.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            settings.arguments = ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]
-            try settings.run()
-            settings.waitUntilExit()
-            if settings.terminationStatus != 0 { warning("Could not open the Full Disk Access pane.") }
+            let hostActive = ProcessInfo.processInfo.environment["NOTESCLI_HOST_ACTIVE"] == "1"
+            if !hostActive && !supportsFolderSelection() { info("Run 'notescli onboard' to install the signed Notes CLI app first.") }
+            openNotesAccess(revealing: hostActive ? CapabilityHostPaths.app : nil, silent: silent)
         }
 
         if only == nil || only == .automation {

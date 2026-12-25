@@ -14,7 +14,7 @@ import Darwin
 struct NotesCLI: ParsableCommand {
     nonisolated(unsafe) private static var hostParentMonitor: DispatchSourceProcess?
     static let version = notesCLIVersion
-    static let configuration = CommandConfiguration(commandName: "notescli", abstract: "Read and manage Apple Notes.", version: version, subcommands: [Accounts.self, Folders.self, ReadList.self, Show.self, IndexedSearch.self, Tags.self, Recent.self, Pinned.self, PaletteCommand.self, EditorBodySearchCommand.self, EditorCommand.self, EditorTemplateCommand.self, EditorNoteCopyCommand.self, Capabilities.self, HelpAlias.self, Add.self, ImportCommand.self, Append.self, Edit.self, Rename.self, Move.self, Delete.self, FolderCommand.self, Export.self, FileCommand.self, Open.self, SyncCommand.self, SyncDaemonCommand.self, WatchCommand.self, EngineCommand.self, OCRCommand.self, ImageLabelsCommand.self, HandwritingCommand.self, PaperCommand.self, MapCommand.self, ScanCommand.self, CameraCommand.self, MathCommand.self, QuickNoteCommand.self, SettingsCommand.self, ChecklistCommand.self, PinCommand.self, UnpinCommand.self, TagCommand.self, LinkCommand.self, CollaborationCommand.self, DeepLink.self, ReportCommand.self, TextCommand.self, FormatCommand.self, AttachCommand.self, AttachmentsCommand.self, AttachmentCommand.self, ReadTableCommand.self, DuplicateCommand.self, RestoreCommand.self, WriteMarkdownCommand.self, NativeDoctor.self, NativeChecklist.self, NativePin.self, NativeTag.self, NativeLink.self, NativeText.self, NativeFormat.self, NativeAttachment.self, NativeTableCommand.self, NativeDuplicate.self, NativeRestore.self, NativeMoveFolder.self, NativeWriteMarkdown.self, Fetch.self, IndexCommand.self, Stats.self, Count.self, ShowMany.self, Selection.self, Backlinks.self, Raw.self, Deleted.self, SmartFolders.self, PrependCommand.self, InsertUnderHeadingCommand.self, ReplaceSectionCommand.self, ReplaceTextCommand.self, ClipCommand.self, Exists.self, HistoryCommand.self, DiffCommand.self, UndoCommand.self, RevertCommand.self, JournalCommand.self, SmartFolderCommand.self, DrawingCommand.self, DiagramCommand.self, RecordingCommand.self, SpeechHelperCommand.self, Doctor.self, Setup.self, Permissions.self, MCPRoot.self, Completion.self, AnchorCommand.self, WaitSyncCommand.self, HostCommand.self, UninstallCommand.self])
+    static let configuration = CommandConfiguration(commandName: "notescli", abstract: "Read and manage Apple Notes.", version: version, subcommands: [Accounts.self, Folders.self, ReadList.self, Show.self, IndexedSearch.self, Tags.self, Recent.self, Pinned.self, PaletteCommand.self, EditorBodySearchCommand.self, EditorCommand.self, EditorTemplateCommand.self, EditorNoteCopyCommand.self, Capabilities.self, HelpAlias.self, Add.self, ImportCommand.self, Append.self, Edit.self, Rename.self, Move.self, Delete.self, FolderCommand.self, Export.self, FileCommand.self, Open.self, SyncCommand.self, SyncDaemonCommand.self, WatchCommand.self, EngineCommand.self, OCRCommand.self, ImageLabelsCommand.self, HandwritingCommand.self, PaperCommand.self, MapCommand.self, ScanCommand.self, CameraCommand.self, MathCommand.self, QuickNoteCommand.self, SettingsCommand.self, ChecklistCommand.self, PinCommand.self, UnpinCommand.self, TagCommand.self, LinkCommand.self, CollaborationCommand.self, DeepLink.self, ReportCommand.self, TextCommand.self, FormatCommand.self, AttachCommand.self, AttachmentsCommand.self, AttachmentCommand.self, ReadTableCommand.self, DuplicateCommand.self, RestoreCommand.self, WriteMarkdownCommand.self, NativeDoctor.self, NativeChecklist.self, NativePin.self, NativeTag.self, NativeLink.self, NativeText.self, NativeFormat.self, NativeAttachment.self, NativeTableCommand.self, NativeDuplicate.self, NativeRestore.self, NativeMoveFolder.self, NativeWriteMarkdown.self, Fetch.self, Benchmark.self, IndexCommand.self, Stats.self, Count.self, ShowMany.self, Selection.self, Backlinks.self, Raw.self, Deleted.self, SmartFolders.self, PrependCommand.self, InsertUnderHeadingCommand.self, ReplaceSectionCommand.self, ReplaceTextCommand.self, ClipCommand.self, Exists.self, HistoryCommand.self, DiffCommand.self, UndoCommand.self, RevertCommand.self, JournalCommand.self, SmartFolderCommand.self, DrawingCommand.self, DiagramCommand.self, RecordingCommand.self, SpeechHelperCommand.self, Doctor.self, Setup.self, Permissions.self, MCPRoot.self, Completion.self, AnchorCommand.self, WaitSyncCommand.self, HostCommand.self, UninstallCommand.self])
     @OptionGroup var options: GlobalOptions
     @Flag(name: .customLong("no-recent"), help: "Hide recently edited titles on the home screen. Also set by NOTESCLI_HOME_RECENT=0.")
     var noRecent = false
@@ -38,9 +38,14 @@ struct NotesCLI: ParsableCommand {
 
     static func main() {
         do {
-            if NotesCLIApplication.isMainExecutable,
-               CommandLine.arguments.count <= 1 || Array(CommandLine.arguments.dropFirst()) == ["__host-daemon"] {
-                CapabilityHostDaemon.run()
+            if NotesCLIApplication.isMainExecutable {
+                switch NotesCLIApplication.launch(arguments: Array(CommandLine.arguments.dropFirst())) {
+                case .background: CapabilityHostDaemon.run()
+                case .setup:
+                    MainActor.assumeIsolated { FinderSetup.open(replacingProcess: true) }
+                    return
+                case .command: break
+                }
             }
             if try runInternalCommand() { return }
             if shouldUseCapabilityHost() {
@@ -104,7 +109,7 @@ struct NotesCLI: ParsableCommand {
             return false
         }
         if let command = CapabilityHostPolicy.commandIndex(arguments).map({ arguments[$0] }),
-           command == "doctor" || command == "capabilities" { return false }
+           command == "doctor" || command == "capabilities" || command == "benchmark" { return false }
         guard arguments != CapabilityHostPolicy.notesAccessProbeArguments,
               CapabilityHostPolicy.allows(arguments) else { return false }
         return CapabilityHostRouting.usesHost(backend: requestedBackend(arguments: options, environment: environment),
@@ -130,6 +135,25 @@ enum NotesCLIApplication {
     static let identifier = "com.saikrishnabolla.notescli.capability-host"
     static let mainPath = "Contents/MacOS/Notes CLI"
     static let helperPath = "Contents/Helpers/notescli"
+
+    enum Launch { case background, setup, command }
+
+    static func launch(arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
+                       pid: pid_t = getpid(), job: (String) -> String? = HostAppService.describeJob) -> Launch {
+        if arguments == ["__host-daemon"] { return .background }
+        guard arguments.isEmpty || (arguments.count == 1 && arguments[0].hasPrefix("-psn_")) else { return .command }
+        // Launch Services supplies the marker from Info.plist. Older login jobs and
+        // direct invocations have no arguments either. Never infer Finder from ppid.
+        guard environment["NOTESCLI_FINDER_LAUNCH"] == "1", OnboardingInteraction.isLocal(environment) else {
+            return arguments.isEmpty ? .background : .command
+        }
+        for label in [HostAppService.legacyLabel, HostAppService.label] {
+            if let description = job("gui/\(getuid())/\(label)"), HostAppService.processID(in: description) == pid {
+                return .background
+            }
+        }
+        return .setup
+    }
 
     static var isMainExecutable: Bool {
         // BundleProgram launches may supply a relative or empty argv[0]. Ask the
@@ -237,6 +261,11 @@ struct Show: ParsableCommand {
     }
     func run() throws {
         if copy { try ClipboardCopy.requireLocalSession() }
+        if options.mayReadDirectly, !passwordStdin, !copy, format != .outline,
+           let note = try? SQLiteNotesStore.directNote(ref) {
+            try display(note)
+            return
+        }
         let backend = try options.backends()
         let note: Note
         if passwordStdin {
@@ -259,13 +288,20 @@ struct Show: ParsableCommand {
             if options.json { try Output.readJSON(outline, backend: backend) }
             else if !options.quiet { print(String(decoding: try NotePresentation.json(outline), as: UTF8.self)) }
             if !options.json { Output.fidelityNotice(backend) }
-        } else if options.json, backend.fidelity == .limited {
-            var value = note
-            if noAttachments { value.attachments = [] }
-            try Output.readJSON(value, backend: backend)
-        } else if !options.quiet || options.json {
-            print(try NotePresentation.render(note, format: options.json ? "json" : format.rawValue, attachments: !noAttachments))
+        } else {
+            try display(note, backend: backend)
             if !options.json { Output.fidelityNotice(backend) }
+        }
+    }
+
+    private func display(_ note: Note, backend: Backends? = nil) throws {
+        guard !options.quiet || options.json else { return }
+        if options.json || format == .json {
+            let value = NotePresentation.JSONNote(note, attachments: !noAttachments, includeRevision: true)
+            if options.json, let backend { try Output.readJSON(value, backend: backend) }
+            else { try Output.json(value) }
+        } else {
+            print(try NotePresentation.render(note, format: format.rawValue, attachments: !noAttachments))
         }
     }
 }
@@ -302,7 +338,12 @@ struct Recent: ParsableCommand {
         if n != nil, limit != nil { throw ValidationError("Choose N or --limit, not both.") }
         try positive(n ?? limit, name: "limit")
     }
-    func run() throws { try Output.notes(options.backends().reader.notes(NoteQuery(limit: n ?? limit ?? 10)), json: options.json) }
+    func run() throws {
+        let count = n ?? limit ?? 10
+        if options.mayReadDirectly, let page = try? SQLiteNotesStore.directRecent(count) {
+            try Output.notes(page.notes, json: options.json)
+        } else { try Output.notes(options.backends().reader.notes(NoteQuery(limit: count)), json: options.json) }
+    }
 }
 struct Add: ParsableCommand {
     static let configuration = CommandConfiguration(discussion: """
@@ -337,7 +378,7 @@ struct Add: ParsableCommand {
         let plan = DryRunPlan(operation: "createNote", target: title, arguments: ["folder": folder ?? ""],
                               resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: markdown), engine: selected.rawValue)
         var native: NativeCreateResult?
-        if let result = try SafetyExecutor.run(options: write, operation: "createNote",
+        if let result = try SafetyExecutor.run(backend, options: write, operation: "createNote",
             arguments: ["title": title, "body": markdown, "folder": folder ?? "", "engine": selected.rawValue],
             allowedPaths: paths, plan: plan, action: {
                 switch selected {
@@ -387,19 +428,19 @@ struct Append: ParsableCommand {
         let plan = DryRunPlan(operation: "appendToNote", target: note.summary.id.uuid, arguments: ["body": markdown],
                               resultingHTML: currentHTML + MarkdownToNotesHTML.convert(markdown).html, engine: selected.rawValue)
         var native: NativeWriteResult?
-        if let result = try SafetyExecutor.run(options: write, operation: "appendToNote", arguments: ["ref": note.summary.id.uuid, "body": markdown],
+        if let result = try SafetyExecutor.run(backend, options: write, operation: "appendToNote", arguments: ["ref": note.summary.id.uuid, "body": markdown],
             note: note, allowedPaths: [note.summary.folderPath], plan: plan,
             action: {
                 switch selected {
-                case .scripting: return try backend.writer().appendToNote(note.summary.id.uuid, markdown: markdown)
+                case .scripting: return try backend.writer().appendToNote(note.summary.id.reference, markdown: markdown)
                 case .native where backend.isFake:
-                    return try backend.writer().appendToNote(note.summary.id.uuid, markdown: markdown)
+                    return try backend.writer().appendToNote(note.summary.id.reference, markdown: markdown)
                 case .native:
                     let value = try NativeNotesWriter().appendMarkdown(
-                        note.summary.id.uuid,
+                        note.summary.id.reference,
                         input: NativeMarkdownInput(source: markdown,
                                                    assetBaseDirectory: markdownInput.assetBaseDirectory),
-                        allowShared: write.allowShared
+                        allowShared: write.allowShared, expected: backend.nativeExpectation(for: note)
                     )
                     native = value; return value.writeResult
                 }
@@ -426,9 +467,9 @@ struct Rename: ParsableCommand {
         let backend = try options.writable(), note = try backend.reader.note(ref)
         let plan = DryRunPlan(operation: "renameNote", target: note.summary.id.uuid, arguments: ["title": title],
                               resultingHTML: try SafetyExecutor.plannedHTML(note, backend: backend, write: write))
-        if let result = try SafetyExecutor.run(options: write, operation: "renameNote", arguments: ["ref": note.summary.id.uuid, "title": title],
+        if let result = try SafetyExecutor.run(backend, options: write, operation: "renameNote", arguments: ["ref": note.summary.id.uuid, "title": title],
             note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan,
-            action: { try backend.writer().renameNote(note.summary.id.uuid, title: title) }) {
+            action: { try backend.writer().renameNote(note.summary.id.reference, title: title) }) {
             try Output.write(result, json: options.json)
         }
     }
@@ -462,9 +503,9 @@ struct Move: ParsableCommand {
                 let paths = [note.summary.folderPath] + (targetPath.map { [$0] } ?? [])
                 let plan = DryRunPlan(operation: "moveNote", target: note.summary.id.uuid, arguments: ["folder": destination],
                                       resultingHTML: try SafetyExecutor.plannedHTML(note, backend: backend, write: write))
-                let result = try SafetyExecutor.run(options: itemWrite, operation: "moveNote", arguments: ["ref": note.summary.id.uuid, "folder": destination],
+                let result = try SafetyExecutor.run(backend, options: itemWrite, operation: "moveNote", arguments: ["ref": note.summary.id.uuid, "folder": destination],
                     note: note, allowedPaths: paths, destructive: true, plan: plan, emitDryRun: false,
-                    action: { try backend.writer().moveNote(note.summary.id.uuid, toFolder: destination) })
+                    action: { try backend.writer().moveNote(note.summary.id.reference, toFolder: destination) })
                 plans.append(plan)
                 items.append(BatchItemResult(ref: note.summary.id.uuid, result: result, error: nil))
             } catch let error as NotesError { items.append(BatchItemResult(ref: note.summary.id.uuid, result: nil, error: error)) }
@@ -502,18 +543,17 @@ struct Delete: ParsableCommand {
                 itemWrite.idempotencyKey = write.idempotencyKey.map { "\($0):\(note.summary.id.uuid)" }
                 let plan = DryRunPlan(operation: "deleteNote", target: note.summary.id.uuid, arguments: [:],
                                       resultingHTML: try SafetyExecutor.plannedHTML(note, backend: backend, write: write), engine: selected.rawValue)
-                let result = try SafetyExecutor.run(options: itemWrite, operation: "deleteNote",
+                let result = try SafetyExecutor.run(backend, options: itemWrite, operation: "deleteNote",
                     arguments: ["ref": note.summary.id.uuid, "engine": selected.rawValue],
                     note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan, emitDryRun: false,
-                    capturePrivatePayloads: !backend.isFake,
                     action: {
                         switch selected {
                         case .scripting:
-                            return try backend.writer().deleteNote(note.summary.id.uuid)
+                            return try backend.writer().deleteNote(note.summary.id.reference)
                         case .native where backend.isFake:
-                            return try backend.writer().deleteNote(note.summary.id.uuid)
+                            return try backend.writer().deleteNote(note.summary.id.reference)
                         case .native:
-                            return try NativeNotesWriter().deleteNote(note.summary.id.uuid, allowShared: write.allowShared).writeResult
+                            return try NativeNotesWriter().deleteNote(note.summary.id.reference, allowShared: write.allowShared).writeResult
                         }
                     })
                 plans.append(plan)
@@ -572,7 +612,7 @@ struct CreateFolder: ParsableCommand {
             let plan = DryRunPlan(operation: "createFolder", target: path.joined(separator: " > "), arguments: ["name": component], resultingHTML: nil)
             var itemWrite = write
             itemWrite.idempotencyKey = write.idempotencyKey.map { "\($0):\(path.joined(separator: ">"))" }
-            if let result = try SafetyExecutor.run(options: itemWrite, operation: "createFolder", arguments: ["name": component, "parent": currentParentRef ?? "", "account": account ?? ""],
+            if let result = try SafetyExecutor.run(backend, options: itemWrite, operation: "createFolder", arguments: ["name": component, "parent": currentParentRef ?? "", "account": account ?? ""],
                 allowedPaths: [path], plan: plan, emitDryRun: false,
                 action: { try writer.createFolder(name: component, parent: currentParentRef, account: account) }) {
                 results.append(result)
@@ -603,7 +643,7 @@ struct RenameFolder: ParsableCommand {
         let source = folder?.path.joined(separator: " > ") ?? ref
         let targetPath = Array(folder?.path.dropLast() ?? []) + [name]
         let plan = DryRunPlan(operation: "renameFolder", target: ref, arguments: ["name": name], resultingHTML: nil)
-        if let result = try SafetyExecutor.run(options: write, operation: "renameFolder", arguments: ["ref": ref, "name": name, "stable_id": folder?.id ?? ""],
+        if let result = try SafetyExecutor.run(backend, options: write, operation: "renameFolder", arguments: ["ref": ref, "name": name, "stable_id": folder?.id ?? ""],
             allowedPaths: [folder?.path, targetPath].compactMap { $0 }, destructive: false, plan: plan,
             action: { try backend.writer().renameFolder(source, name: name) }) { try Output.write(result, json: options.json) }
     }
@@ -661,7 +701,7 @@ struct DeleteFolder: ParsableCommand {
         if backend.isFake && expectCount == nil {
             if !write.dryRun { try confirm("Delete folder \(ref) and move its notes to Recently Deleted?", yes: yes) }
             let plan = DryRunPlan(operation: "deleteFolder", target: folder.path.joined(separator: " > "), arguments: [:], resultingHTML: nil)
-            if let result = try SafetyExecutor.run(options: write, operation: "deleteFolder", arguments: ["ref": ref, "stable_id": folder.id], allowedPaths: [folder.path],
+            if let result = try SafetyExecutor.run(backend, options: write, operation: "deleteFolder", arguments: ["ref": ref, "stable_id": folder.id], allowedPaths: [folder.path],
                 plan: plan, action: { try backend.writer().deleteFolder(ref) }) { try Output.write(result, json: options.json) }
             return
         }
@@ -675,19 +715,19 @@ struct DeleteFolder: ParsableCommand {
         }
         var plans: [DryRunPlan] = []
         for summary in notes {
-            let note = try backend.reader.note(summary.id.uuid)
+            let note = try backend.reader.note(summary.id.reference)
             let plan = DryRunPlan(operation: "deleteNote", target: summary.id.uuid, arguments: [:],
                                   resultingHTML: try SafetyExecutor.plannedHTML(note, backend: backend, write: write))
             var itemWrite = write
             itemWrite.idempotencyKey = write.idempotencyKey.map { "\($0):note:\(summary.id.uuid)" }
-            _ = try SafetyExecutor.run(options: itemWrite, operation: "deleteNote", arguments: ["ref": summary.id.uuid], note: note,
+            _ = try SafetyExecutor.run(backend, options: itemWrite, operation: "deleteNote", arguments: ["ref": summary.id.uuid], note: note,
                 allowedPaths: [note.summary.folderPath], destructive: true,
                 plan: plan, emitDryRun: false,
                 action: {
                     if let scripting = writer as? ScriptingNotesWriter {
-                        return try scripting.deleteNote(summary.id.uuid, allowedFolderIDs: allowedFolderIDs)
+                        return try scripting.deleteNote(summary.id.reference, allowedFolderIDs: allowedFolderIDs)
                     }
-                    return try writer.deleteNote(summary.id.uuid)
+                    return try writer.deleteNote(summary.id.reference)
                 })
             plans.append(plan)
         }
@@ -696,7 +736,7 @@ struct DeleteFolder: ParsableCommand {
             var itemWrite = write
             itemWrite.idempotencyKey = write.idempotencyKey.map { "\($0):folder:\(item.path.joined(separator: ">"))" }
             let itemRef = backend.isFake ? item.path.joined(separator: " > ") : (item.coreDataID ?? item.path.joined(separator: " > "))
-            if let result = try SafetyExecutor.run(options: itemWrite, operation: "deleteFolder", arguments: ["ref": itemRef, "stable_id": item.id], allowedPaths: [item.path],
+            if let result = try SafetyExecutor.run(backend, options: itemWrite, operation: "deleteFolder", arguments: ["ref": itemRef, "stable_id": item.id], allowedPaths: [item.path],
                 destructive: false, plan: plan, emitDryRun: false, action: { try writer.deleteFolder(itemRef) }), item.path == folder.path {
                 try Output.write(result, json: options.json)
             }

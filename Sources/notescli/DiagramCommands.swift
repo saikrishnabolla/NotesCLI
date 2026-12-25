@@ -122,6 +122,7 @@ struct DiagramAdd: ParsableCommand {
 
     func run() throws {
         let backend = try options.writable()
+        if !write.dryRun { try backend.requireLiveNotes() }
         try requireDiagramNative()
         let target = try backend.reader.note(note)
         let renderOptions = try diagram.renderOptions()
@@ -132,9 +133,9 @@ struct DiagramAdd: ParsableCommand {
                               resultingHTML: SafetyExecutor.html(target), engine: "native")
         var captured: NativeAttachmentResult?
         var pixels: DiagramPixelSize?
-        let result = try SafetyExecutor.run(options: write, operation: "diagramAdd", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "diagramAdd", arguments: arguments,
             note: target, allowedPaths: [target.summary.folderPath], destructive: true, plan: plan) {
-                let value = try DiagramWriteService().add(file: path, to: target.summary.id.uuid, options: renderOptions,
+                let value = try DiagramWriteService().add(file: path, to: target.summary.id.reference, options: renderOptions,
                                                           mode: diagram.insertion, position: position, allowShared: write.allowShared)
                 captured = value.0
                 pixels = value.1
@@ -162,6 +163,7 @@ struct DiagramCreate: ParsableCommand {
 
     func run() throws {
         let backend = try options.writable()
+        if !write.dryRun { try backend.requireLiveNotes() }
         try requireDiagramNative()
         let renderOptions = try diagram.renderOptions()
         let path = diagramFile(file)
@@ -173,7 +175,7 @@ struct DiagramCreate: ParsableCommand {
                               resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: ""), engine: "native")
         var captured: NativeCreateResult?
         var pixels: DiagramPixelSize?
-        let result = try SafetyExecutor.run(options: write, operation: "diagramCreate", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "diagramCreate", arguments: arguments,
             allowedPaths: targetPath.map { [$0] } ?? [], plan: plan) {
                 let value = try DiagramWriteService().create(file: path, title: title, folder: folder, options: renderOptions,
                                                              mode: diagram.insertion, allowShared: write.allowShared)

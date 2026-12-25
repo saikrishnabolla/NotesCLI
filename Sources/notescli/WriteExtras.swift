@@ -16,9 +16,10 @@ func writeExtraCreate(options: GlobalOptions, write: WriteOptions, title: String
                           arguments: ["folder": folder ?? "", "attachments": paths.joined(separator: ",")],
                           resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: markdown.source), engine: "native")
     var captured: NativeCreateResult?
-    let result = try SafetyExecutor.run(options: write, operation: "createNote",
+    let result = try SafetyExecutor.run(backend, options: write, operation: "createNote",
         arguments: ["title": title, "body": markdown.source, "folder": folder ?? "", "attachments": paths.joined(separator: ","), "engine": "native"],
         allowedPaths: targetPath.map { [$0] } ?? [], plan: plan) {
+            try backend.requireLiveNotes()
             let frozen = try paths.map { try FrozenAttachmentInput(file: URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath)) }
             let value = try NativeNotesWriter().createNote(
                 title: title,
@@ -66,12 +67,13 @@ func writeExtraAttach(options: GlobalOptions, write: WriteOptions, ref: String, 
     let plan = DryRunPlan(operation: pasteboard ? "attachPasteboard" : "attachFile", target: note.summary.id.uuid,
                           arguments: ["source": source, "position": position.map(String.init) ?? ""],
                           resultingHTML: SafetyExecutor.html(note), engine: "native")
-    let result = try SafetyExecutor.run(options: write, operation: pasteboard ? "attachPasteboard" : "attachFile",
+    let result = try SafetyExecutor.run(backend, options: write, operation: pasteboard ? "attachPasteboard" : "attachFile",
         arguments: ["ref": note.summary.id.uuid, "source": source, "position": position.map(String.init) ?? "", "engine": "native"],
         note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan) {
+            try backend.requireLiveNotes()
             let frozen = try pasteboard ? frozenPasteboardInput() : FrozenAttachmentInput(file: URL(fileURLWithPath: NSString(string: path!).expandingTildeInPath))
-            let value = try NativeNotesWriter().insertFrozenFile(note.summary.id.uuid, frozen: frozen, position: position,
-                                                                 imageView: view, allowShared: write.allowShared)
+            let value = try NativeNotesWriter().insertFrozenFile(note.summary.id.reference, frozen: frozen, position: position,
+                imageView: view, allowShared: write.allowShared, expected: backend.nativeExpectation(for: note))
             captured = value
             return value.write.writeResult
         }
@@ -115,28 +117,31 @@ func writeExtraEdit(options: GlobalOptions, write: WriteOptions, ref: String) th
     let plan = DryRunPlan(operation: "edit", target: note.summary.id.uuid, arguments: [:],
                           resultingHTML: SafetyExecutor.bodyHTML(title: note.summary.title, markdown: edited), engine: selected.rawValue)
     var native: NativeWriteResult?
-    let result = try SafetyExecutor.run(options: write, operation: "edit",
+    let result = try SafetyExecutor.run(backend, options: write, operation: "edit",
         arguments: ["ref": note.summary.id.uuid, "body": edited, "engine": selected.rawValue], note: note,
         allowedPaths: [note.summary.folderPath], destructive: true, plan: plan) {
             switch selected {
             case .native where backend.isFake:
                 return try backend.writer().replaceBody(
-                    note.summary.id.uuid, markdown: edited,
+                    note.summary.id.reference, markdown: edited,
                     allowAttachmentLoss: write.allowAttachmentLoss
                 )
             case .native:
                 let value = try NativeNotesWriter().writeMarkdown(
-                    note.summary.id.uuid,
+                    note.summary.id.reference,
                     input: NativeMarkdownInput(
                         source: edited,
                         assetBaseDirectory: URL(fileURLWithPath: FileManager.default.currentDirectoryPath,
                                                 isDirectory: true)
                     ),
-                    dryRun: false, backup: false, allowShared: write.allowShared
+                    dryRun: false, backup: false, allowShared: write.allowShared, expected: backend.nativeExpectation(for: note)
                 )
                 native = value; return value.writeResult
             case .scripting:
-                return try backend.writer().replaceBody(note.summary.id.uuid, markdown: edited, allowAttachmentLoss: write.allowAttachmentLoss)
+                guard try NoteRevision.value(backend.freshNote(note.summary.id)) == NoteRevision.value(note) else {
+                    throw NotesError("stale_note", "The note changed while the editor was open. Review it before saving.")
+                }
+                return try backend.writer().replaceBody(note.summary.id.reference, markdown: edited, allowAttachmentLoss: write.allowAttachmentLoss)
             }
         }
     guard let result else { return }
@@ -205,9 +210,10 @@ struct SmartFolderCreate: ParsableCommand {
         let plan = DryRunPlan(operation: "smartFolderCreate", target: name,
                               arguments: ["tags": values.joined(separator: ","), "match": match.rawValue], resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "smartFolderCreate",
+        let result = try SafetyExecutor.run(backend, options: write, operation: "smartFolderCreate",
             arguments: ["name": name, "tags": values.joined(separator: ","), "match": match.rawValue, "engine": "native"],
             allowedPaths: [[name]], plan: plan) {
+                try backend.requireLiveNotes()
                 let value = try NativeNotesWriter().createSmartFolder(name: name, tags: values, matchAll: match == .all)
                 captured = value; return value.writeResult
             }
@@ -225,9 +231,10 @@ private func smartFolderWrite(options: GlobalOptions, write: WriteOptions, ref: 
     let plan = DryRunPlan(operation: operation, target: folder.id,
                           arguments: ["name": name ?? "", "expected_count": String(expected)], resultingHTML: nil, engine: "native")
     var captured: NativeWriteResult?
-    let result = try SafetyExecutor.run(options: write, operation: operation,
+    let result = try SafetyExecutor.run(backend, options: write, operation: operation,
         arguments: ["ref": folder.id, "name": name ?? "", "expected_count": String(expected), "engine": "native"],
         allowedPaths: [folder.path], destructive: true, plan: plan) {
+            try backend.requireLiveNotes()
             let writer = NativeNotesWriter()
             let value = try delete ? writer.deleteSmartFolder(folder.id, expectedCount: expected)
                                    : writer.renameSmartFolder(folder.id, name: name!, expectedCount: expected)
@@ -253,10 +260,11 @@ struct SmartFolderEditRules: ParsableCommand {
         let backend = try options.writable(); _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         let folder = try SafetyExecutor.folder(ref, reader: backend.reader)
         guard let folder, folder.isSmartFolder else { throw NotesError("smart_folder_not_found", "No Smart Folder matches the reference.") }
+        try backend.requireLiveNotes()
         let writer = NativeNotesWriter(), previousQuery = try writer.smartFolderQuery(folder.id)
         let plan = DryRunPlan(operation: "smartFolderEditRules", target: folder.id, arguments: ["query_json": queryJSON, "expected_count": String(expectedCount)], resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "smartFolderEditRules", arguments: ["ref": folder.id, "stable_id": folder.id, "query_json": queryJSON, "previous_query_json": previousQuery, "expected_count": String(expectedCount), "engine": "native"], allowedPaths: [folder.path], destructive: true, plan: plan) {
+        let result = try SafetyExecutor.run(backend, options: write, operation: "smartFolderEditRules", arguments: ["ref": folder.id, "stable_id": folder.id, "query_json": queryJSON, "previous_query_json": previousQuery, "expected_count": String(expectedCount), "engine": "native"], allowedPaths: [folder.path], destructive: true, plan: plan) {
             let value = try writer.editSmartFolderRules(folder.id, queryJSON: queryJSON,
                                                         expectedCount: expectedCount,
                                                         expectedCurrentQuery: previousQuery)
@@ -279,6 +287,7 @@ struct SmartFolderEditTyped: ParsableCommand {
         let backend = try options.writable(); _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         let folder = try SafetyExecutor.folder(ref, reader: backend.reader)
         guard let folder, folder.isSmartFolder else { throw NotesError("smart_folder_not_found", "No Smart Folder matches the reference.") }
+        try backend.requireLiveNotes()
         let writer = NativeNotesWriter(), previousQuery = try writer.smartFolderQuery(folder.id)
         let sections = try csvValues(attachments).map { value -> SmartFolderAttachmentSection in
             guard let section = SmartFolderAttachmentSection(name: value) else { throw ValidationError("Unknown attachment rule: \(value).") }
@@ -292,7 +301,7 @@ struct SmartFolderEditTyped: ParsableCommand {
         let queryJSON = try rules.json()
         let plan = DryRunPlan(operation: "smartFolderEditTyped", target: folder.id, arguments: ["query_json": queryJSON, "expected_count": String(expectedCount)], resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "smartFolderEditTyped", arguments: ["ref": folder.id, "stable_id": folder.id, "query_json": queryJSON, "previous_query_json": previousQuery, "expected_count": String(expectedCount), "engine": "native"], allowedPaths: [folder.path], destructive: true, plan: plan) {
+        let result = try SafetyExecutor.run(backend, options: write, operation: "smartFolderEditTyped", arguments: ["ref": folder.id, "stable_id": folder.id, "query_json": queryJSON, "previous_query_json": previousQuery, "expected_count": String(expectedCount), "engine": "native"], allowedPaths: [folder.path], destructive: true, plan: plan) {
             let value = try writer.editSmartFolderRules(folder.id, queryJSON: queryJSON,
                                                         expectedCount: expectedCount,
                                                         expectedCurrentQuery: previousQuery)

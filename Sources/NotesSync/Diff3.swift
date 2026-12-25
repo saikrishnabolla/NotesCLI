@@ -7,6 +7,22 @@ public struct MergeResult: Equatable, Sendable {
 }
 
 public enum Diff3 {
+    static func hasConflictMarkers(_ text: String, resolving: Bool) -> Bool {
+        // A separator alone is also a Markdown heading underline. Only treat it
+        // as a leftover marker when this file has an outstanding conflict.
+        var start = false, separator = false, end = false
+        for line in text.split(whereSeparator: \.isNewline) {
+            if resolving && ["<<<<<<< LOCAL", "||||||| BASE", "=======", ">>>>>>> NOTES"].contains(line.trimmingCharacters(in: .whitespaces)) {
+                return true
+            }
+            if line.hasPrefix("<<<<<<< ") { start = true }
+            if line == "=======" { separator = true }
+            if line.hasPrefix(">>>>>>> ") { end = true }
+            if start && separator && end { return true }
+        }
+        return false
+    }
+
     private struct Hunk: Equatable {
         var range: Range<Int>
         var replacement: [String]

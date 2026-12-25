@@ -285,20 +285,22 @@ extension CapabilityCatalog {
 }
 
 public enum CapabilityReporter {
-    public static func report() -> CapabilityReport {
+    public static func report(checkAccess: Bool = true) -> CapabilityReport {
         let permissionStates = [
-            "fullDiskAccess": fullDiskAccess(),
-            "automation": automation(),
-            "speech": speech()
+            "fullDiskAccess": checkAccess ? fullDiskAccess() : "not checked",
+            "automation": checkAccess ? automation() : "not checked",
+            "speech": checkAccess ? speech() : "not checked"
         ]
-        let doctor = NativeNotesWriter().doctor()
-        let nativeAvailable = doctor.usable
+        let doctor = checkAccess ? NativeNotesWriter().doctor() : nil
         let rows = CapabilityCatalog.features.map { definition in
             let readEngine = CapabilityCatalog.readEngine(for: definition)
             let writeEngine = CapabilityCatalog.writeEngine(for: definition)
             let audioFeature = definition.feature.localizedCaseInsensitiveContains("audio") ||
                 definition.feature.localizedCaseInsensitiveContains("recording") ||
                 definition.feature.localizedCaseInsensitiveContains("transcript")
+            let nativeStatus = doctor.map {
+                $0.usable && CapabilityCatalog.optionalSelectorsPresent(for: definition.feature, missing: $0.missingOptional) ? "available" : "missing"
+            } ?? "not checked"
             return CapabilityFeature(
                 feature: definition.feature,
                 read: definition.read,
@@ -310,14 +312,14 @@ public enum CapabilityReporter {
                     "automation": writeEngine == "scripting" ? permissionStates["automation"]! : "not required",
                     "speech": audioFeature ? permissionStates["speech"]! : "not required"
                 ],
-                nativeSelectors: writeEngine == "native" ? (nativeAvailable && CapabilityCatalog.optionalSelectorsPresent(for: definition.feature, missing: doctor.missingOptional) ? "available" : "missing") : "not required",
+                nativeSelectors: writeEngine == "native" ? nativeStatus : "not required",
                 reasons: CapabilityCatalog.limitations[definition.feature] ?? [:]
             )
         }
         return CapabilityReport(macOS: ProcessInfo.processInfo.operatingSystemVersionString,
                                 permissions: permissionStates,
-                                nativeFrameworkLoaded: doctor.frameworkLoaded,
-                                nativeMissing: doctor.missing,
+                                nativeFrameworkLoaded: doctor?.frameworkLoaded ?? false,
+                                nativeMissing: doctor?.missing ?? [],
                                 features: rows)
     }
 

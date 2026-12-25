@@ -51,15 +51,16 @@ struct CameraPhoto: ParsableCommand {
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var images: [FrozenAttachmentInput] = []
         var inserted: [NativeAttachmentResult] = []
-        let result = try SafetyExecutor.run(options: write, operation: "cameraPhoto", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "cameraPhoto", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
                                             destructive: true, plan: plan) {
+            if backend.isFake && sourceImage == nil { return FakeParityWrite.result(note, storing: "camera photos") }
             images = try cameraSource(sourceImage).capture(request)
             if backend.isFake { return FakeParityWrite.result(note, storing: "camera photos") }
             let writer = NativeNotesWriter()
             for (index, image) in images.enumerated() {
                 inserted.append(try writer.insertFrozenFile(
-                    note.summary.id.uuid, frozen: image,
+                    note.summary.id.reference, frozen: image,
                     position: position.map { $0 + index }, imageView: nil,
                     allowShared: write.allowShared
                 ))
@@ -100,16 +101,17 @@ struct CameraScan: ParsableCommand {
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var pages: [FrozenAttachmentInput] = []
         var capturedResult: NativeScanResult?
-        let result = try SafetyExecutor.run(options: write, operation: "cameraScan", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "cameraScan", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
-                                            destructive: true, plan: plan, capturePrivatePayloads: !backend.isFake,
+                                            destructive: true, plan: plan,
                                             finishArguments: {
             ["page_sha256": pages.map(\.sha256).joined(separator: ",")]
         }) {
+            if backend.isFake && sourceImage == nil { return FakeParityWrite.result(note, storing: "camera scans") }
             pages = try cameraSource(sourceImage).capture(request).map(ScanCorrection.correctedPage)
             if backend.isFake { return FakeParityWrite.result(note, storing: "camera scans") }
             let value = try NativeNotesWriter().insertScan(
-                note.summary.id.uuid, pages: pages, position: position, allowShared: write.allowShared
+                note.summary.id.reference, pages: pages, position: position, allowShared: write.allowShared
             )
             capturedResult = value
             return value.write.writeResult

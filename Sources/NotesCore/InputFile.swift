@@ -84,15 +84,19 @@ public enum InputFile {
     }
 
     public static func readImportText(_ resolved: URL) throws -> String {
-        let input = try openRegularSource(resolved, kind: "import document", maxBytes: maxTextBytes)
+        try readRegularText(resolved, kind: "import document")
+    }
+
+    public static func readRegularText(_ url: URL, kind: String) throws -> String {
+        let input = try openRegularSource(url, kind: kind, maxBytes: maxTextBytes)
         defer { try? input.close() }
         var data = Data()
         while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
             data.append(chunk)
-            guard data.count <= maxTextBytes else { throw tooLarge("import document", maxTextBytes) }
+            guard data.count <= maxTextBytes else { throw tooLarge(kind, maxTextBytes) }
         }
         guard let text = String(data: data, encoding: .utf8) else {
-            throw NotesError("invalid_encoding", "The import document must be UTF-8 text.")
+            throw NotesError("invalid_encoding", "The \(kind) must be UTF-8 text.")
         }
         return text
     }

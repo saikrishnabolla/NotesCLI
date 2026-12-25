@@ -29,8 +29,8 @@ private final class StoreByteCounter: @unchecked Sendable {
     var bytesWritten = 0
 }
 
-final class NativeContractTests: XCTestCase {
-    private func report(failing feature: NativeContractFeature) -> NativeContractReport {
+extension NativeContractReport {
+    static func fixture(failing feature: NativeContractFeature? = nil) -> NativeContractReport {
         let features = NativeContractFeature.allCases.map { candidate in
             let failures: [NativeContractFailure] = candidate == feature
                 ? [.init(kind: .selector, name: "fault_injected", expected: nil, actual: nil)] : []
@@ -42,8 +42,11 @@ final class NativeContractTests: XCTestCase {
                                     cliVersion: "test", cacheKey: "test", checkedAt: Date(),
                                     classCount: 0, selectorCount: 0, kvcKeyCount: 0, ivarCount: 0,
                                     objcMessageCount: 0, abiEncodingCount: 0,
-                                    features: features, ok: false)
+                                    features: features, ok: feature == nil)
     }
+}
+
+final class NativeContractTests: XCTestCase {
 
     func testChangedEncodingFailsOnlyOwningFeature() throws {
         let table = NativeContractRequirement.selector(
@@ -189,7 +192,7 @@ final class NativeContractTests: XCTestCase {
                     counter.bytesWritten += 1
                     throw NotesError("test", "The store must not open.")
                 },
-                contractProvider: { self.report(failing: feature) }
+                contractProvider: { .fixture(failing: feature) }
             )
             let operation: () throws -> Void
             switch feature {
@@ -240,7 +243,7 @@ final class NativeContractTests: XCTestCase {
                     counter.bytesWritten += 1
                     throw NotesError("test", "The store must not open.")
                 },
-                contractProvider: { self.report(failing: feature) }
+                contractProvider: { .fixture(failing: feature) }
             )
 
             XCTAssertThrowsError(try writer.createNote(

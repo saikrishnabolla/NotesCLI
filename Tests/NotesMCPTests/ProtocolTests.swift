@@ -212,7 +212,7 @@ final class ProtocolTests: XCTestCase {
         ]))
         XCTAssertNil(ocr["error"])
         XCTAssertEqual(calls.last?.0, "ocr_set")
-        XCTAssertEqual(calls.last?.1["ref"] as? String, "welcome")
+        XCTAssertEqual(calls.last?.1["ref"] as? String, "id:welcome")
         XCTAssertEqual(calls.last?.1["text"] as? String, "Exact OCR")
 
         let labels = try structured(call(server, "image_labels_set", [
@@ -621,7 +621,8 @@ final class ProtocolTests: XCTestCase {
         var calls: [(String, [String: Any])] = []
         let server = MCPServer(reader: fake, writer: fake, allowNative: true, nativeHandler: { tool, arguments in
             calls.append((tool, arguments))
-            return try MCPNativeResult(result: WriteResult(outcome: .verified, noteID: NoteID(uuid: arguments["ref"] as? String ?? "created")),
+            let id = try (arguments["ref"] as? String).map { try fake.note($0).summary.id } ?? NoteID(uuid: "created")
+            return try MCPNativeResult(result: WriteResult(outcome: .verified, noteID: id),
                                        operationID: "native-operation", value: ["ok": true])
         })
         _ = try call(server, "create_note", ["title": "With file", "body": "Body", "folder": "Notes", "attachments": ["/tmp/file"]])
@@ -634,7 +635,7 @@ final class ProtocolTests: XCTestCase {
         ]))
         XCTAssertEqual(scripted["engine"] as? String, "scripting")
         XCTAssertEqual(calls.map(\.0), ["create_note", "create_note", "create_note", "create_note", "update_note"])
-        XCTAssertEqual(calls[4].1["ref"] as? String, "welcome")
+        XCTAssertEqual(calls[4].1["ref"] as? String, "id:welcome")
     }
     func testNativeEngineRequestsNeverSilentlyDowngrade() throws {
         let fake = InMemoryNotes.sample()
@@ -746,7 +747,7 @@ final class ProtocolTests: XCTestCase {
         var calls = 0
         let server = MCPServer(reader: fake, writer: fake, allowNative: true, nativeHandler: { _, arguments in
             calls += 1
-            return try MCPNativeResult(result: WriteResult(outcome: .verified, noteID: NoteID(uuid: arguments["ref"] as! String)),
+            return try MCPNativeResult(result: WriteResult(outcome: .verified, noteID: fake.note(arguments["ref"] as! String).summary.id),
                                        operationID: "shared-native", value: ["ok": true])
         }, syncWaiter: { _, _, _ in false })
         let refused = try structured(call(server, "update_note", ["ref": "welcome", "body": "Changed"]))
@@ -758,6 +759,52 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual((written["result"] as? [String: Any])?["syncPending"] as? Bool, true)
         XCTAssertEqual(written["operationID"] as? String, "shared-native")
     }
+    func testFolderMoveScopesBothFoldersAndBackupsToOneAccount() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let accounts = [Account(id: "home", name: "Home", kind: "local"), Account(id: "work", name: "Work", kind: "icloud")]
+        func folder(_ id: String, _ name: String, _ account: Account, parent: Folder? = nil) -> Folder {
+            Folder(id: id, name: name, accountID: account.id, parentID: parent?.id, path: (parent?.path ?? []) + [name],
+                   isSmartFolder: false, isRecentlyDeleted: false, noteCount: 0)
+        }
+        let work = folder("w", "Projects", accounts[1])
+        let folders = [work, folder("wc", "Drafts", accounts[1], parent: work), folder("wp", "Archive", accounts[1]),
+                       folder("h", "Projects", accounts[0]), folder("hp", "Archive", accounts[0])]
+        let notes = InMemoryNotes(accounts: accounts, folders: folders)
+        var ids: [String: String] = [:]
+        for item in folders { ids[item.id] = try notes.createNote(title: item.id, markdown: "Body", folder: item.id).noteID?.uuid }
+        var calls = [[String: Any]]()
+        let server = MCPServer(reader: notes, writer: notes, allowNative: true, nativeHandler: { _, args in
+            calls.append(args)
+            return try MCPNativeResult(result: WriteResult(outcome: .verified, folderID: args["ref"] as? String), value: ["ok": true])
+        }, stateRoot: root)
+        for (args, code) in [(["ref": "Projects"], "ambiguous_folder"), (["ref": "w", "account": "Absent"], "account_not_found"),
+                             (["ref": "w", "parent": "hp", "account": "Work"], "folder_not_found"),
+                             (["ref": "w", "parent": "hp"], "invalid_folder_move"), (["ref": "w", "parent": "wc"], "invalid_folder_move"),
+                             (["ref": "w", "parent": "wp", "write_folders": "Projects"], "write_not_allowed")] {
+            let denied = try structured(call(server, "move_folder", args))
+            XCTAssertEqual((denied["error"] as? [String: Any])?["code"] as? String, code, "\(args)")
+        }
+        let plan = try structured(call(server, "move_folder", ["ref": "Projects", "parent": "Archive", "account": "Work", "dry_run": true]))
+        let resolved = try XCTUnwrap(plan["arguments"] as? [String: String])
+        XCTAssertEqual(resolved, ["ref": "w", "parent": "wp", "account": "work"])
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        _ = try call(server, "move_folder", resolved)
+        XCTAssertEqual(calls.first?["ref"] as? String, "w")
+        XCTAssertEqual(calls.first?["parent"] as? String, "wp")
+        XCTAssertEqual(calls.first?["account"] as? String, "work")
+        let snapshots = SnapshotStore(rootURL: root.appendingPathComponent("snapshots"), attachmentRoots: [])
+        for item in folders {
+            XCTAssertEqual(try snapshots.history(XCTUnwrap(ids[item.id])).count, ["w", "wc"].contains(item.id) ? 1 : 0)
+        }
+        _ = try call(server, "move_folder", ["ref": "Drafts", "account": "WORK"])
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.last?["ref"] as? String, "wc")
+        XCTAssertNil(calls.last?["parent"])
+        XCTAssertEqual(calls.last?["account"] as? String, "work")
+    }
+
     func testNativeWriteUsesStableIdentityAndSurfacesOperationID() throws {
         let fake = InMemoryNotes.sample()
         var dispatchedRef: String?
@@ -773,7 +820,7 @@ final class ProtocolTests: XCTestCase {
                                        operationID: "operation-123", value: ["ok": true])
         })
         let result = try structured(call(server, "pin_note", ["ref": "Welcome"]))
-        XCTAssertEqual(dispatchedRef, "welcome")
+        XCTAssertEqual(dispatchedRef, "id:welcome")
         XCTAssertEqual(result["engine"] as? String, "native")
         XCTAssertEqual(result["operationID"] as? String, "operation-123")
         let journalID = try XCTUnwrap(result["journalID"] as? String)
@@ -1020,7 +1067,9 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual((accounts["default_location"] as? [String: Any])?["folderName"] as? String, "Notes")
         XCTAssertNotNil(try structured(call(server, "list_folders"))["folders"])
         XCTAssertNotNil(try structured(call(server, "list_tags"))["tags"])
-        XCTAssertEqual((try structured(call(server, "get_notes", ["refs": ["welcome", "shopping"]]))["notes"] as? [Any])?.count, 2)
+        let refs = ["welcome", "shopping"]
+        let notes = try XCTUnwrap(structured(call(server, "get_notes", ["refs": refs]))["notes"] as? [[String: Any]])
+        XCTAssertEqual(notes.compactMap { $0["revision"] as? String }, try refs.map { try NoteRevision.value(server.reader.note($0)) })
         let resources = try request(server, method: "resources/list")["result"] as! [String: Any]
         XCTAssertEqual((resources["resources"] as? [Any])?.count, 1)
         XCTAssertNotNil(try request(server, method: "resources/read", params: ["uri": "notes://note/welcome"])["result"])
@@ -1066,21 +1115,183 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual((diff["report"] as? [String: Any])?["action"] as? String, "unchanged")
         let dryPush = try structured(call(server, "file_push", ["path": path.path, "dry_run": true]))
         XCTAssertEqual(dryPush["dry_run"] as? Bool, true)
+        let originalDigest = try XCTUnwrap(dryPush["file_sha256"] as? String)
+        let revision = try XCTUnwrap(dryPush["revision"] as? String)
+        XCTAssertEqual(revision, try NoteRevision.value(fake.note("welcome")))
 
         let local = try String(contentsOf: path).replacingOccurrences(of: "Welcome to notescli. Browse your shopping notes. #demo", with: "changed")
         try local.write(to: path, atomically: true, encoding: .utf8)
         let safetyRoot = root.appendingPathComponent("safety")
         let denied = MCPServer(reader: fake, writer: fake, writeFolders: "Personal", stateRoot: safetyRoot)
+        let deniedPreview = try structured(call(denied, "file_push", ["path": path.path, "dry_run": true]))
+        XCTAssertEqual((deniedPreview["error"] as? [String: Any])?["code"] as? String, "write_not_allowed")
         let deniedPush = try structured(call(denied, "file_push", ["path": path.path]))
         XCTAssertEqual((deniedPush["error"] as? [String: Any])?["code"] as? String, "write_not_allowed")
         XCTAssertEqual(try fake.note("welcome").document?.text, "Welcome to notescli. Browse your shopping notes. #demo")
 
         let allowed = MCPServer(reader: fake, writer: fake, writeFolders: "Notes", stateRoot: safetyRoot)
-        _ = try call(allowed, "file_push", ["path": path.path, "idempotency_key": "file-push-test"])
+        let stale = try structured(call(allowed, "file_push", ["path": path.path, "expect_file_sha256": originalDigest]))
+        XCTAssertEqual((stale["error"] as? [String: Any])?["code"] as? String, "stale_file")
+        let wrongNote = try structured(call(allowed, "file_push", ["path": path.path, "dry_run": true, "expect_revision": "stale"]))
+        XCTAssertEqual((wrongNote["error"] as? [String: Any])?["code"] as? String, "stale_note")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: safetyRoot.appendingPathComponent("journal.sqlite").path))
+        let reviewed = try structured(call(allowed, "file_push", ["path": path.path, "dry_run": true, "expect_revision": revision]))
+        let currentDigest = try XCTUnwrap(reviewed["file_sha256"] as? String)
+        XCTAssertEqual(currentDigest, FrozenAttachmentInput.hash(Data(local.utf8)))
+        _ = try call(allowed, "file_push", ["path": path.path, "idempotency_key": "file-push-test",
+                                         "expect_file_sha256": currentDigest, "expect_revision": revision])
         XCTAssertEqual(try fake.note("welcome").document?.text, "changed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: safetyRoot.appendingPathComponent("journal.sqlite").path))
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(at: safetyRoot.appendingPathComponent("snapshots/welcome"), includingPropertiesForKeys: nil).isEmpty)
     }
+    func testSyncNotesAndFilePushNeedFullReadsBeforeTouchingFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("notescli-mcp-limited-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let notes = InMemoryNotes.sample()
+        let server = MCPServer(reader: notes, writer: notes, stateRoot: root, readFidelity: "limited")
+        for dryRun in [true, false] {
+            let folder = try structured(call(server, "sync_notes", ["directory": root.path, "folder": "Notes", "dry_run": dryRun]))
+            let file = try structured(call(server, "file_push", ["path": root.appendingPathComponent("missing.md").path, "dry_run": dryRun]))
+            for response in [folder, file] {
+                XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "limited_read_unsupported")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    func testSyncNotesKeepsOutcomeAndConflictCountWhenActionsExceedResponseLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = root.appendingPathComponent("files"), sample = InMemoryNotes.sample()
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let notes = try InMemoryNotes(accounts: sample.accounts(), folders: sample.folders(account: nil))
+        for i in 0..<180 {
+            let name = "\(i)-" + String(repeating: "a", count: 210) + ".md"
+            try Data("Draft \(i)".utf8).write(to: files.appendingPathComponent(name))
+        }
+        let server = MCPServer(reader: notes, writer: notes, stateRoot: root.appendingPathComponent("safety"))
+        var args: [String: Any] = ["directory": files.path, "folder": "fake-folder", "idempotency_key": "big-sync", "dry_run": true]
+        for preview in [true, false] {
+            args["dry_run"] = preview
+            let response = try call(server, "sync_notes", args)
+            let value = try structured(response)
+            XCTAssertEqual(response["isError"] as? Bool, false)
+            XCTAssertEqual(value["truncated"] as? Bool, true)
+            XCTAssertEqual(value["total_actions"] as? Int, 180)
+            XCTAssertLessThanOrEqual(try JSONSerialization.data(withJSONObject: value).count, MCPServer.textLimit)
+            let details = try XCTUnwrap(value[preview ? "report" : "details"] as? [String: Any])
+            XCTAssertEqual(details["conflicts"] as? Int, 0)
+            let actions = try XCTUnwrap(details["actions"] as? [[String: Any]])
+            XCTAssertTrue((1..<180).contains(actions.count))
+            XCTAssertEqual(try notes.notes(NoteQuery()).count, preview ? 0 : 180)
+            if !preview {
+                XCTAssertEqual((value["result"] as? [String: Any])?["outcome"] as? String, "verified")
+                XCTAssertNotNil(value["journalID"] as? String)
+                let replay = try structured(call(server, "sync_notes", args))
+                XCTAssertEqual(replay["replayed"] as? Bool, true)
+                XCTAssertEqual(value["journalID"] as? String, replay["journalID"] as? String)
+                XCTAssertNil(replay["details"])
+            }
+        }
+    }
+
+    func testSyncNotesPreviewsAndSnapshotsOnlyTheSelectedAccountSubtree() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("notescli-mcp-sync-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("markdown"), state = root.appendingPathComponent("safety")
+        let sample = InMemoryNotes.sample()
+        let child = try XCTUnwrap(sample.createFolder(name: "Archive", parent: "fake-folder", account: nil).folderID)
+        _ = try sample.moveNote("welcome", toFolder: child)
+        let other = Account(id: "other", name: "Other", kind: "local")
+        let duplicate = Folder(id: "other-folder", name: "Notes", accountID: other.id, parentID: nil, path: ["Notes"],
+                               isSmartFolder: false, isRecentlyDeleted: false, noteCount: 1)
+        var foreign = try sample.note("shopping")
+        foreign.summary.accountID = other.id
+        foreign.summary.folderID = duplicate.id
+        let notes = try InMemoryNotes(accounts: sample.accounts() + [other], folders: sample.folders(account: nil) + [duplicate],
+                                      notes: [sample.note("welcome"), foreign])
+        let server = MCPServer(reader: notes, writer: notes, writeFolders: "Notes", stateRoot: state)
+        let args = ["directory": directory.path, "folder": "fake-folder"]
+        var previewArgs: [String: Any] = args
+        previewArgs["dry_run"] = true
+        previewArgs["idempotency_key"] = "preview"
+        previewArgs["write_folders"] = "Private"
+        let denied = try structured(call(server, "sync_notes", previewArgs))
+        XCTAssertEqual((denied["error"] as? [String: Any])?["code"] as? String, "write_not_allowed")
+        previewArgs["write_folders"] = "Notes"
+        let preview = try structured(call(server, "sync_notes", previewArgs))
+        XCTAssertEqual(preview["dry_run"] as? Bool, true)
+        XCTAssertEqual(preview["tool"] as? String, "sync_notes")
+        XCTAssertEqual(preview["engine"] as? String, "scripting")
+        XCTAssertEqual(preview["message"] as? String, "No changes made.")
+        XCTAssertEqual(preview["arguments"] as? [String: String], args)
+        let report = try XCTUnwrap(preview["report"] as? [String: Any])
+        let actions = try XCTUnwrap(report["actions"] as? [[String: Any]])
+        XCTAssertEqual(actions.compactMap { $0["kind"] as? String }, ["createLocal"])
+        XCTAssertEqual(actions.first?["path"] as? String, "Archive/Welcome.md")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
+
+        let executed = try structured(call(server, "sync_notes", args))
+        XCTAssertEqual((executed["result"] as? [String: Any])?["outcome"] as? String, "verified")
+        let file = directory.appendingPathComponent("Archive/Welcome.md")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("Shopping.md").path))
+        try "---\nnotes-id: welcome\n---\nedited".write(to: file, atomically: true, encoding: .utf8)
+        let history = directory.appendingPathComponent(".notescli-sync.json"), before = try Data(contentsOf: history)
+        let update = try structured(call(server, "sync_notes", previewArgs))
+        let plan = try XCTUnwrap(update["report"] as? [String: Any])
+        XCTAssertEqual((plan["actions"] as? [[String: Any]])?.first?["kind"] as? String, "updateNote")
+        XCTAssertEqual(try notes.note("welcome").document?.text, try sample.note("welcome").document?.text)
+        XCTAssertEqual(try Data(contentsOf: history), before)
+        _ = try call(server, "sync_notes", args)
+        XCTAssertEqual(try notes.note("welcome").document?.text, "edited")
+        let snapshots = SnapshotStore(rootURL: state.appendingPathComponent("snapshots"), attachmentRoots: [])
+        XCTAssertEqual(try snapshots.load("welcome").note.document?.text, try sample.note("welcome").document?.text)
+        XCTAssertTrue(try snapshots.history("shopping").isEmpty)
+    }
+
+    func testSyncNotesCanExportSharedNotesButRefusesEditsAndDeletes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("notescli-mcp-shared-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sample = InMemoryNotes.sample()
+        var shared = try sample.note("welcome")
+        shared.summary.isShared = true
+        let notes = try InMemoryNotes(accounts: sample.accounts(), folders: sample.folders(account: nil), notes: [shared])
+        let server = MCPServer(reader: notes, writer: notes, writeFolders: "Notes", stateRoot: root.appendingPathComponent("safety"))
+        let directory = root.appendingPathComponent("markdown"), file = directory.appendingPathComponent("Welcome.md")
+        var args: [String: Any] = ["directory": directory.path, "folder": "Notes"]
+        _ = try call(server, "sync_notes", args)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        try "---\nnotes-id: welcome\n---\nedited".write(to: file, atomically: true, encoding: .utf8)
+        let edit = try structured(call(server, "sync_notes", args))
+        XCTAssertEqual((edit["error"] as? [String: Any])?["code"] as? String, "shared_write_refused")
+        XCTAssertEqual(try notes.note("welcome").document?.text, shared.document?.text)
+        try FileManager.default.removeItem(at: file)
+        args["propagate_deletes"] = true
+        args["allow_shared"] = true
+        let deletion = try structured(call(server, "sync_notes", args))
+        XCTAssertEqual((deletion["error"] as? [String: Any])?["code"] as? String, "native_required")
+        XCTAssertFalse(try notes.note("welcome").summary.isDeleted)
+    }
+
+    func testSyncNotesJournalsAnUnresolvedWriteAsUnknown() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("notescli-mcp-pending-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("markdown"), state = root.appendingPathComponent("safety")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let pending = #"{"version":1,"rootFolder":"Notes","entries":{},"pending":[{"kind":"delete","noteID":"welcome","expected":""}]}"#
+        try Data(pending.utf8).write(to: directory.appendingPathComponent(".notescli-sync.json"))
+        let notes = InMemoryNotes.sample()
+        let server = MCPServer(reader: notes, writer: notes, writeFolders: "Notes", stateRoot: state)
+        let result = try call(server, "sync_notes", ["directory": directory.path, "folder": "Notes"])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual((try structured(result)["result"] as? [String: Any])?["outcome"] as? String, "unknown")
+        let entry = try XCTUnwrap(WriteJournal(url: state.appendingPathComponent("journal.sqlite")).list(limit: 1).first)
+        XCTAssertEqual(entry.outcome, .unknown)
+        XCTAssertFalse(try notes.note("welcome").summary.isDeleted)
+    }
+
     func testInvalidArgumentsAndToolErrors() throws {
         let server = MCPServer(reader: InMemoryNotes.sample())
         for arguments: [String: Any] in [["limit": -1], ["limit": true], ["limit": "3"], ["unknown": "x"]] {

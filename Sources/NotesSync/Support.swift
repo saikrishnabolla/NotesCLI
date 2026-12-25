@@ -66,7 +66,13 @@ enum SafePath {
         if value.isEmpty { value = "untitled" }
         if value.utf8.count > limit {
             let suffix = String(StableHash.hex(value).prefix(10))
-            value = String(value.prefix(max(1, limit - suffix.count - 1))) + "-" + suffix
+            let budget = max(0, limit - suffix.count - 1)
+            var prefix = ""
+            for character in value {
+                guard prefix.utf8.count + character.utf8.count <= budget else { break }
+                prefix.append(character)
+            }
+            value = prefix + "-" + suffix
         }
         return value
     }

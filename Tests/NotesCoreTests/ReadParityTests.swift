@@ -26,6 +26,32 @@ final class ReadParityTests: XCTestCase {
         XCTAssertThrowsError(try StableCursor.decode("not-a-cursor"))
     }
 
+    func testDatePagingKeepsAdjacentDatesAndAcceptsPreviousCursors() throws {
+        let sample = InMemoryNotes.sample()
+        var newer = try sample.note("shopping"), older = try sample.note("welcome")
+        let t = 800_000_000.0
+        let a = Date(timeIntervalSinceReferenceDate: t.nextUp), b = Date(timeIntervalSinceReferenceDate: t)
+        XCTAssertGreaterThan(a, b)
+        XCTAssertEqual(a.timeIntervalSince1970, b.timeIntervalSince1970)
+        newer.summary.modified = a; newer.summary.created = a
+        older.summary.modified = b; older.summary.created = b
+        let notes = InMemoryNotes(notes: [older, newer])
+        for sort in [NoteSort.modified, .created, .opened] {
+            let first = try ReadCursorPaging.page(notes, query: .init(), sort: sort, cursor: nil, limit: 1)
+            XCTAssertEqual(first.notes.first?.id.uuid, "shopping")
+            let next = try XCTUnwrap(first.nextCursor)
+            let last = try ReadCursorPaging.page(notes, query: .init(), sort: sort, cursor: next, limit: 1)
+            XCTAssertEqual(last.notes.map(\.id.uuid), ["welcome"])
+            XCTAssertNil(last.nextCursor)
+        }
+        let old = try StableCursor.encode(.init(sort: "modified", key: "1800000000", id: "welcome"))
+        XCTAssertEqual(try ReadCursorPaging.page(sample, query: .init(), sort: .modified, cursor: old, limit: 1).notes.map(\.id.uuid), ["shopping"])
+        for bad in ["nan", "-inf", "inf", "bad"] {
+            let invalid = try StableCursor.encode(.init(sort: "modified", key: bad, id: "welcome"))
+            XCTAssertThrowsError(try ReadCursorPaging.page(sample, query: .init(), sort: .modified, cursor: invalid, limit: 1))
+        }
+    }
+
     func testClassicDrawingJSONStrokesBecomeSVGAndMentionIdentityRenders() throws {
         let data = try JSONSerialization.data(withJSONObject: ["strokes": [[["x": 1, "y": 2], ["x": 3, "y": 4]]]])
         let svg = try XCTUnwrap(NotesDrawingDecoder.svg(data))

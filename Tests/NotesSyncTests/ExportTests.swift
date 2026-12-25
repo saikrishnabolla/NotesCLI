@@ -38,6 +38,18 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(".notescli-export.json").path))
     }
 
+    func testExportUsesIDWhenAnotherNoteHasThatTitle() throws {
+        let notes = InMemoryNotes.sample(), root = try temporaryDirectory()
+        _ = try notes.renameNote("shopping", title: "welcome")
+        let report = try NotesExporter(reader: notes).run(ExportOptions(output: root, template: "{{body}}", filenameTemplate: "{{id}}"))
+
+        XCTAssertEqual(report.exported, 2)
+        for id in ["welcome", "shopping"] {
+            let file = root.appendingPathComponent("Notes/\(id).md")
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), try notes.note("id:" + id).document?.text)
+        }
+    }
+
     func testAllArchiveAndStructuredFormats() throws {
         for format in [NotesExportFormat.html, .json, .ndjson, .sqlite, .zip] {
             let root = try temporaryDirectory().appendingPathComponent(format.rawValue)
@@ -85,6 +97,31 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: markdownRoot.appendingPathComponent("F/id-attachments/asset-pixel.png")), png)
         let html = try NotesExporter(reader: fake).run(ExportOptions(output: root.appendingPathComponent("html"), format: .html, embedMedia: true))
         XCTAssertTrue(try String(contentsOfFile: try XCTUnwrap(html.files.first)).contains("data:image/png;base64,"))
+    }
+
+    func testTemplateKeepsPlaceholdersInNoteValuesAndFilenamesLiteral() throws {
+        var note = try InMemoryNotes.sample().note("welcome")
+        note.summary.title = "旅行 {{tags}} {{body}}"
+        note.summary.tags = ["{{title}}", "🌲"]
+        let body = "Cafe\u{301} {{title}} {{body}}"
+        note.document = NoteDocument(text: body, runs: [])
+
+        let options = ExportOptions(output: try temporaryDirectory(), format: .html,
+                                    template: "{{title}}|{{tags}}|{{body}}{{body}}|{{other}}",
+                                    filenameTemplate: "{{title}}-{{tags}}-{{other}}")
+        let report = try NotesExporter(reader: InMemoryNotes(notes: [note])).run(options)
+        let file = URL(fileURLWithPath: try XCTUnwrap(report.files.first))
+        XCTAssertEqual(file.lastPathComponent, "旅行 {{tags}} {{body}}-{{title}}, 🌲-{{other}}.html")
+        let expected = "旅行 {{tags}} {{body}}|{{title}}, 🌲|<p>\(body)</p><p>\(body)</p>|{{other}}"
+        XCTAssertEqual(try Data(contentsOf: file), Data(expected.utf8))
+    }
+
+    func testTemplatePreservesUnmatchedBracesAndUnicodeAroundFields() throws {
+        let summary = try InMemoryNotes.sample().note("welcome").summary
+        let prefix = "{{旅行}}{{ title }}{{TITLE}}" + String(repeating: "{", count: 4096)
+        let template = prefix + "{{id}}/{{body}}\u{301}🌲{{title}"
+        let result = ExportTemplate.render(template, summary: summary, body: "Cafe")
+        XCTAssertEqual(Data(result.utf8), Data((prefix + "welcome/Cafe\u{301}🌲{{title}").utf8))
     }
 
     func testPruneRemovesOnlyManagedDeletedNoteFiles() throws {

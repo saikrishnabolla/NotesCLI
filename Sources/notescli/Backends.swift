@@ -14,7 +14,33 @@ struct Backends {
     let fidelity: NotesReadFidelity
     let unavailableFields: [String]
 
-    static func make(_ name: String?, live: Bool = false, automationSnapshotTTL: TimeInterval = 1) throws -> Backends {
+    static func stateRoot(sample: Bool) -> URL {
+        sample ? MCPConfiguration.home.appendingPathComponent(".notescli-fake") : NotesSafetyPaths.applicationSupport
+    }
+
+    var stateRoot: URL { Self.stateRoot(sample: isFake) }
+    var journalURL: URL { stateRoot.appendingPathComponent("journal.sqlite") }
+    var snapshots: SnapshotStore {
+        SnapshotStore(rootURL: stateRoot.appendingPathComponent("snapshots", isDirectory: true),
+                      attachmentRoots: isFake ? [] : nil)
+    }
+
+    func freshNote(_ id: NoteID) throws -> Note {
+        if reader is SQLiteNotesStore { return try SQLiteNotesStore(refresh: true).note(id.reference) }
+        return try reader.noteForWriteCheck(id: id.uuid.isEmpty ? id.coreDataID ?? "" : id.uuid)
+    }
+
+    func nativeExpectation(for note: Note) -> NativeWriteExpectation? {
+        fidelity == .full && !isFake ? NativeWriteExpectation(note: note) : nil
+    }
+
+    func requireLiveNotes() throws {
+        guard !isFake else {
+            throw NotesError("native_unavailable", "This command needs Apple Notes and cannot run with the fake backend.")
+        }
+    }
+
+    static func make(_ name: String?, live: Bool = false, automationSnapshotTTL: TimeInterval = 1, indexed: Bool = false) throws -> Backends {
         let name = name ?? ProcessInfo.processInfo.environment["NOTESCLI_BACKEND"] ?? "default"
         if name == "fake" {
             let fake = InMemoryNotes.sample()
@@ -23,7 +49,7 @@ struct Backends {
         }
         guard name == "default" else { throw NotesError("invalid_backend", "Unknown backend: \(name)") }
         do {
-            let reader = try makeReader(live: live)
+            let reader: any NotesReading = try indexed ? LiveSQLiteNotesStore(deferred: true) : makeReader(live: live)
             return Backends(reader: reader, writer: { try makeWriter(reader: reader) }, openNote: openInNotes,
                             isFake: false, fidelity: .full, unavailableFields: [])
         } catch let error as NotesError where error.code == "full_disk_access_denied" {
@@ -55,7 +81,7 @@ func makeWriter(reader: any NotesReading) throws -> any NotesWriting {
                 .first { $0.id.caseInsensitiveCompare(ref) == .orderedSame }?.coreDataID
         },
         verifier: verifier.verify,
-        noteReader: { try SQLiteNotesStore(refresh: true).note($0) })
+        noteReader: { try SQLiteNotesStore(refresh: true).note("id:" + $0) })
 }
 
 final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownAssetResolvingWriting, @unchecked Sendable {
@@ -63,15 +89,22 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
     private let base: any NotesWriting
     private let allowShared: Bool
     private let assetBaseDirectory: URL?
+    private let expected: NativeWriteExpectation?
 
-    init(base: any NotesWriting, allowShared: Bool, assetBaseDirectory: URL?) {
+    init(base: any NotesWriting, allowShared: Bool, assetBaseDirectory: URL?, expected: NativeWriteExpectation? = nil) {
         self.base = base
         self.allowShared = allowShared
         self.assetBaseDirectory = assetBaseDirectory
+        self.expected = expected
     }
 
     func resolvingMarkdownAssets(relativeTo directory: URL) -> any NotesWriting {
-        NativeBodyWriter(base: base, allowShared: allowShared, assetBaseDirectory: directory)
+        NativeBodyWriter(base: base, allowShared: allowShared, assetBaseDirectory: directory, expected: expected)
+    }
+
+    func resolvingMarkdownAssets(relativeTo directory: URL, reviewedNote: Note) -> any NotesWriting {
+        NativeBodyWriter(base: base, allowShared: allowShared, assetBaseDirectory: directory,
+                         expected: expected ?? NativeWriteExpectation(note: reviewedNote))
     }
 
     func createNote(title: String, markdown: String, folder: String?) throws -> WriteResult {
@@ -86,7 +119,7 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
         try NativeNotesWriter().appendMarkdown(
             ref,
             input: NativeMarkdownInput(source: markdown, assetBaseDirectory: assetBaseDirectory),
-            allowShared: allowShared
+            allowShared: allowShared, expected: expected
         ).writeResult
     }
     func replaceBody(_ ref: String, markdown: String) throws -> WriteResult {
@@ -95,7 +128,7 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
             input: NativeMarkdownInput(source: markdown, assetBaseDirectory: assetBaseDirectory),
             dryRun: false,
             backup: false,
-            allowShared: allowShared
+            allowShared: allowShared, expected: expected
         ).writeResult
     }
     func replaceBody(_ ref: String, markdown: String, allowAttachmentLoss: Bool) throws -> WriteResult {
@@ -105,7 +138,7 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
         try NativeNotesWriter().prependMarkdown(
             ref,
             input: NativeMarkdownInput(source: markdown, assetBaseDirectory: assetBaseDirectory),
-            allowShared: allowShared
+            allowShared: allowShared, expected: expected
         ).writeResult
     }
     func insertUnderHeading(_ ref: String, heading: String, markdown: String, allowAttachmentLoss: Bool) throws -> WriteResult {
@@ -113,7 +146,7 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
             ref,
             underHeading: heading,
             input: NativeMarkdownInput(source: markdown, assetBaseDirectory: assetBaseDirectory),
-            allowShared: allowShared
+            allowShared: allowShared, expected: expected
         ).writeResult
     }
     func replaceSection(_ ref: String, heading: String, markdown: String, allowAttachmentLoss: Bool) throws -> WriteResult {
@@ -121,12 +154,12 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
             ref,
             heading: heading,
             input: NativeMarkdownInput(source: markdown, assetBaseDirectory: assetBaseDirectory),
-            allowShared: allowShared
+            allowShared: allowShared, expected: expected
         ).writeResult
     }
     func replaceText(_ ref: String, find: String, replacement: String, allowAttachmentLoss: Bool) throws -> WriteResult {
         try NativeNotesWriter().replaceText(ref, find: find, replacement: replacement,
-                                            allowShared: allowShared).writeResult
+                                            allowShared: allowShared, expected: expected).writeResult
     }
     func renameNote(_ ref: String, title: String) throws -> WriteResult { try base.renameNote(ref, title: title) }
     func moveNote(_ ref: String, toFolder: String) throws -> WriteResult { try base.moveNote(ref, toFolder: toFolder) }
@@ -143,7 +176,7 @@ final class NativeBodyWriter: NotesWriting, LosslessAttachmentWriting, MarkdownA
 }
 
 func bodyRewriteWriter(options: GlobalOptions, allowDowngrade: Bool, allowShared: Bool,
-                       assetBaseDirectory: URL?, backend: Backends) throws -> any NotesWriting {
+                       assetBaseDirectory: URL?, backend: Backends, reviewedNote: Note? = nil) throws -> any NotesWriting {
     let base = try backend.writer()
     if options.resolvedEngine == .native, !backend.isFake {
         guard UnifiedNative.nativeAvailable() else {
@@ -153,7 +186,11 @@ func bodyRewriteWriter(options: GlobalOptions, allowDowngrade: Bool, allowShared
             return ScriptingRewriteGuard(writer: base, reader: backend.reader, allowDowngrade: allowDowngrade,
                                          nativeUnavailable: true)
         }
-        return NativeBodyWriter(base: base, allowShared: allowShared, assetBaseDirectory: assetBaseDirectory)
+        let expected = reviewedNote.flatMap { backend.nativeExpectation(for: $0) }
+        if reviewedNote != nil && expected == nil {
+            throw NotesError("native_unavailable", "Native file push needs full access to verify the reviewed note.")
+        }
+        return NativeBodyWriter(base: base, allowShared: allowShared, assetBaseDirectory: assetBaseDirectory, expected: expected)
     }
     return ScriptingRewriteGuard(writer: base, reader: backend.reader, allowDowngrade: allowDowngrade)
 }

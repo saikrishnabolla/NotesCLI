@@ -61,14 +61,15 @@ struct RecordingAdd: ParsableCommand {
     func run() throws {
         let backend = try options.writable()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
-        _ = try backend.reader.summary(note)
+        let target = try backend.reader.summary(note)
+        if !write.dryRun { try backend.requireLiveNotes() }
         let source = try InputFile.validated(URL(fileURLWithPath: NSString(string: file).expandingTildeInPath),
                                              kind: "audio file", maxBytes: AudioTranscriber.maxAudioBytes)
         let prepared = write.dryRun ? nil : try AudioTranscriber.prepareBlocking(source, title: title)
         let segments = try recordingTranscriptSegments(transcribe: transcribe, transcriptFile: transcriptFile,
                                                        audio: prepared?.url, locale: locale, dryRun: write.dryRun)
         let frozen = try prepared.map { try FrozenAttachmentInput(file: $0.url) }
-        try UnifiedNative.noteWrite(options: options, write: write, ref: note, operation: "recordingAdd",
+        try UnifiedNative.noteWrite(options: options, write: write, ref: target.id.reference, operation: "recordingAdd",
                                     arguments: ["file": source.path, "title": title ?? "", "transcribe": String(transcribe),
                                                 "transcriptFile": transcriptFile ?? ""]) { stableRef in
             guard let prepared, let frozen else { preconditionFailure("Dry runs do not execute writes") }
@@ -95,6 +96,7 @@ struct RecordingCreate: ParsableCommand {
     func run() throws {
         let backend = try options.writable()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
+        if !write.dryRun { try backend.requireLiveNotes() }
         let source = try InputFile.validated(URL(fileURLWithPath: NSString(string: file).expandingTildeInPath),
                                              kind: "audio file", maxBytes: AudioTranscriber.maxAudioBytes)
         let targetPath = try SafetyExecutor.folderPath(folder, reader: backend.reader)
@@ -107,7 +109,7 @@ struct RecordingCreate: ParsableCommand {
                                                        audio: prepared?.url, locale: locale, dryRun: write.dryRun)
         let frozen = try prepared.map { try FrozenAttachmentInput(file: $0.url) }
         var captured: NativeRecordingResult?
-        let result = try SafetyExecutor.run(options: write, operation: "recordingCreate",
+        let result = try SafetyExecutor.run(backend, options: write, operation: "recordingCreate",
             arguments: ["title": title, "folder": folder, "file": source.path, "transcribe": String(transcribe),
                         "transcriptFile": transcriptFile ?? "", "engine": "native"],
             allowedPaths: targetPath.map { [$0] } ?? [], plan: plan) {
@@ -176,7 +178,7 @@ struct RecordingTranscribe: ParsableCommand {
                 }
             }
         }
-        try UnifiedNative.noteWrite(options: options, write: write, ref: loaded.summary.id.uuid, operation: "recordingTranscribe",
+        try UnifiedNative.noteWrite(options: options, write: write, ref: loaded.summary.id.reference, operation: "recordingTranscribe",
                                     arguments: ["attachment": attachmentID ?? "", "locale": locale ?? "",
                                                 "transcriptFile": transcriptFile ?? ""]) { stableRef in
             NativeActionResult(try NativeNotesWriter().writeRecordingTranscripts(stableRef, transcripts: transcripts,

@@ -23,7 +23,7 @@ struct AttachmentMarkupInspect: ParsableCommand {
         let backend = try options.backends()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         guard !backend.isFake else { throw NotesError("native_unavailable", "Editable markup is unavailable with the fake backend.") }
-        let stableRef = try backend.reader.summary(ref).id.uuid
+        let stableRef = try backend.reader.summary(ref).id.reference
         try Output.json(EngineMarkupReadResponse(engine: "native", result: try NativeNotesWriter()
             .attachmentMarkupMetadata(stableRef, attachmentID: attachmentID)))
     }
@@ -50,7 +50,7 @@ struct AttachmentMarkupExport: ParsableCommand {
         let backend = try options.backends()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         guard !backend.isFake else { throw NotesError("native_unavailable", "Editable markup is unavailable with the fake backend.") }
-        let stableRef = try backend.reader.summary(ref).id.uuid
+        let stableRef = try backend.reader.summary(ref).id.reference
         let value = try NativeNotesWriter().attachmentMarkupData(stableRef, attachmentID: attachmentID)
         let target = try value.write(to: URL(fileURLWithPath: NSString(string: output).expandingTildeInPath))
         let response = AttachmentMarkupExportResponse(metadata: value.metadata, path: target.path)
@@ -102,14 +102,14 @@ struct AttachmentMarkupCopy: ParsableCommand {
         let backend = try options.writable()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         guard !backend.isFake else { throw NotesError("native_unavailable", "Editable markup is unavailable with the fake backend.") }
-        let stableSourceRef = try backend.reader.summary(sourceRef).id.uuid
+        let sourceID = try backend.reader.summary(sourceRef).id
         try UnifiedNative.noteWrite(
             options: options, write: write, ref: ref, operation: "attachmentMarkupCopy",
-            arguments: ["attachment_id": attachmentID, "source_ref": stableSourceRef,
+            arguments: ["attachment_id": attachmentID, "source_ref": sourceID.uuid,
                         "source_attachment_id": sourceAttachmentID]
         ) { stableRef in
             NativeActionResult(try NativeNotesWriter().copyAttachmentMarkup(
-                stableRef, attachmentID: attachmentID, sourceRef: stableSourceRef,
+                stableRef, attachmentID: attachmentID, sourceRef: sourceID.reference,
                 sourceAttachmentID: sourceAttachmentID, allowShared: write.allowShared
             ))
         }
@@ -148,7 +148,7 @@ struct AttachmentMarkupList: ParsableCommand {
         let backend = try options.backends()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         guard !backend.isFake else { throw NotesError("native_unavailable", "Editable markup is unavailable with the fake backend.") }
-        let stableRef = try backend.reader.summary(ref).id.uuid
+        let stableRef = try backend.reader.summary(ref).id.reference
         let values = try NativeNotesWriter().attachmentMarkupAnnotations(stableRef, attachmentID: attachmentID)
         if options.json { try Output.json(EngineMarkupReadResponse(engine: "native", result: values)) }
         else { Output.table(["ID", "TYPE", "PAGE", "X", "Y", "WIDTH", "HEIGHT", "TEXT"], values.map {
@@ -231,7 +231,7 @@ struct AttachmentMarkupRender: ParsableCommand {
         let backend = try options.backends()
         _ = try UnifiedNative.engine(options, scriptingAvailable: false, fake: backend.isFake)
         guard !backend.isFake else { throw NotesError("native_unavailable", "Editable markup is unavailable with the fake backend.") }
-        let stableRef = try backend.reader.summary(ref).id.uuid
+        let stableRef = try backend.reader.summary(ref).id.reference
         let data = try NativeNotesWriter().renderAttachmentMarkup(stableRef, attachmentID: attachmentID)
         let target = URL(fileURLWithPath: NSString(string: output).expandingTildeInPath).standardizedFileURL
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)

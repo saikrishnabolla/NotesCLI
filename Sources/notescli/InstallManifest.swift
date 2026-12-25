@@ -11,6 +11,7 @@ struct MCPInstallRecord: Codable, Equatable {
     var readOnly: Bool
     var allowNative: Bool
     var entry: MCPEntryOwnership?
+    var mode: String?
 }
 
 struct MCPEntryOwnership: Codable, Equatable {
@@ -31,18 +32,19 @@ struct InstallManifestDocument: Codable {
 }
 
 enum InstallManifest {
-    static var applicationSupport: URL {
-        MCPConfiguration.home.appendingPathComponent("Library/Application Support/NotesCLI", isDirectory: true)
+    static func url(in home: URL) -> URL {
+        home.appendingPathComponent("Library/Application Support/NotesCLI/install-manifest.json")
     }
 
-    static var url: URL { applicationSupport.appendingPathComponent("install-manifest.json") }
+    static var url: URL { url(in: MCPConfiguration.home) }
+    static var applicationSupport: URL { url.deletingLastPathComponent() }
 
     static func recordMCPClient(_ client: MCPClient, readOnly: Bool, allowNative: Bool,
-                                entry: MCPEntryOwnership? = nil) throws {
+                                entry: MCPEntryOwnership? = nil, mode: String? = nil) throws {
         var manifest = try load()
         manifest.mcpClients.removeAll { $0.client == client.rawValue }
         manifest.mcpClients.append(MCPInstallRecord(client: client.rawValue, readOnly: readOnly,
-                                                    allowNative: allowNative, entry: entry))
+                                                    allowNative: allowNative, entry: entry, mode: mode))
         manifest.mcpClients.sort { $0.client < $1.client }
         try save(manifest)
     }
@@ -51,14 +53,18 @@ enum InstallManifest {
         try mcpClientRecord(client) != nil
     }
 
-    static func mcpClientRecord(_ client: MCPClient) throws -> MCPInstallRecord? {
-        try load().mcpClients.first { $0.client == client.rawValue }
+    static func mcpClientRecord(_ client: MCPClient, at path: URL = url) throws -> MCPInstallRecord? {
+        try load(from: path).mcpClients.first { $0.client == client.rawValue }
     }
 
-    static func removeMCPClient(_ client: MCPClient) throws {
-        var manifest = try load()
-        manifest.mcpClients.removeAll { $0.client == client.rawValue }
-        try save(manifest)
+    static func removeMCPClient(_ record: MCPInstallRecord, at path: URL = url) throws {
+        // A client command may have taken long enough for another setup to replace the record.
+        var manifest = try load(from: path)
+        guard let index = manifest.mcpClients.firstIndex(of: record) else {
+            throw NotesError("removal_changed", "The connection record changed. Review what will be removed and try again.")
+        }
+        manifest.mcpClients.remove(at: index)
+        try save(manifest, to: path)
     }
 
     static func recordFile(_ file: URL, category: InstalledFileCategory) throws {
@@ -70,21 +76,22 @@ enum InstallManifest {
         try save(manifest)
     }
 
-    static func filesToRemove(keepConfig: Bool) throws -> [InstalledFileRecord] {
-        let manifest = try load()
+    static func filesToRemove(keepConfig: Bool, home: URL = MCPConfiguration.home) throws -> [InstalledFileRecord] {
+        let manifest = try load(from: url(in: home))
         return try manifest.files.filter { !keepConfig || $0.category != .config }.map { record in
             var record = record
-            record.path = try validatedOwnedPath(URL(fileURLWithPath: record.path))
+            record.path = try validatedOwnedPath(URL(fileURLWithPath: record.path), home: home)
             return record
         }
     }
 
-    static func removeRecordedFile(_ record: InstalledFileRecord, fileManager: FileManager = .default) throws {
-        var manifest = try load()
+    static func removeRecordedFile(_ record: InstalledFileRecord, home: URL = MCPConfiguration.home, fileManager: FileManager = .default) throws {
+        let manifestURL = url(in: home)
+        var manifest = try load(from: manifestURL)
         guard manifest.files.contains(record) else {
             throw NotesError("uninstall_not_owned", "Refusing to remove a file not recorded by NotesCLI.")
         }
-        let path = try validatedOwnedPath(URL(fileURLWithPath: record.path))
+        let path = try validatedOwnedPath(URL(fileURLWithPath: record.path), home: home)
         var isDirectory: ObjCBool = false
         if fileManager.fileExists(atPath: path, isDirectory: &isDirectory) {
             guard !isDirectory.boolValue else {
@@ -93,42 +100,46 @@ enum InstallManifest {
             try fileManager.removeItem(atPath: path)
         }
         manifest.files.removeAll { $0 == record }
-        try save(manifest)
+        try save(manifest, to: manifestURL)
     }
 
-    static func removeManifestIfEmpty(keepConfig: Bool, fileManager: FileManager = .default) throws {
+    static func removeManifestIfEmpty(keepConfig: Bool, home: URL = MCPConfiguration.home, fileManager: FileManager = .default) throws {
         guard !keepConfig else { return }
-        let manifest = try load()
+        let manifestURL = url(in: home)
+        let manifest = try load(from: manifestURL)
         guard manifest.mcpClients.isEmpty, manifest.files.isEmpty else { return }
-        if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        if fileManager.fileExists(atPath: manifestURL.path) { try fileManager.removeItem(at: manifestURL) }
     }
 
-    static func load() throws -> InstallManifestDocument {
-        guard FileManager.default.fileExists(atPath: url.path) else { return InstallManifestDocument() }
-        let value = try JSONDecoder().decode(InstallManifestDocument.self, from: Data(contentsOf: url))
+    static func load(from path: URL = url) throws -> InstallManifestDocument {
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch CocoaError.fileReadNoSuchFile { return InstallManifestDocument() }
+        let value = try JSONDecoder().decode(InstallManifestDocument.self, from: data)
         guard value.owner == "NotesCLI", value.schemaVersion == 1 else {
             throw NotesError("invalid_install_manifest", "The NotesCLI install manifest has an unknown owner or version.")
         }
         return value
     }
 
-    private static func save(_ manifest: InstallManifestDocument) throws {
-        try FileManager.default.createDirectory(at: applicationSupport, withIntermediateDirectories: true,
+    private static func save(_ manifest: InstallManifestDocument, to path: URL = url) throws {
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try (try encoder.encode(manifest) + Data("\n".utf8)).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try (try encoder.encode(manifest) + Data("\n".utf8)).write(to: path, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
     }
 
-    private static func validatedOwnedPath(_ file: URL) throws -> String {
+    private static func validatedOwnedPath(_ file: URL, home: URL = MCPConfiguration.home) throws -> String {
         let path = file.standardizedFileURL.path
-        let support = applicationSupport.standardizedFileURL.path + "/"
-        let launchAgents = MCPConfiguration.home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let manifestURL = url(in: home).standardizedFileURL
+        let support = manifestURL.deletingLastPathComponent().path + "/"
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
             .standardizedFileURL.path + "/"
-        let mcpLog = MCPConfiguration.home.appendingPathComponent("Library/Logs/notescli-mcp-http.log")
+        let mcpLog = home.appendingPathComponent("Library/Logs/notescli-mcp-http.log")
             .standardizedFileURL.path
-        let isSupportFile = path.hasPrefix(support) && path != url.path
+        let isSupportFile = path.hasPrefix(support) && path != manifestURL.path
         let name = URL(fileURLWithPath: path).lastPathComponent
         let isLaunchAgent = path.hasPrefix(launchAgents) && name.hasPrefix("com.saikrishnabolla.notescli") && name.hasSuffix(".plist")
         guard isSupportFile || isLaunchAgent || path == mcpLog else {

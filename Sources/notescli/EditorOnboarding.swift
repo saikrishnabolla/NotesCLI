@@ -2,28 +2,48 @@ import Foundation
 import NotesCore
 
 enum EditorOnboarding {
-    enum Choice: String { case skipped, pending, enabled }
-    enum Startup { case running, needsAccessibility }
+    enum Choice: String, Sendable { case skipped, pending, enabled }
+    enum Startup: Sendable { case running, needsAccessibility }
     static let step = "editor"
 
-    static func run(choice: Choice?, ask: () -> Bool?, save: (Choice) throws -> Void,
-                    isEnabled: () throws -> Bool, openGuide: () -> Bool?, confirmAccess: () -> Bool,
-                    start: () throws -> Startup, show: (String) -> Void) throws {
-        guard choice != .skipped, choice != .enabled else { return }
-        if choice == nil {
-            if try isEnabled() { try save(.enabled); return }
-            guard let accepted = ask() else { return }
-            if !accepted { try save(.skipped); return }
-            try save(.pending)
-        }
+    static func shouldOffer(choice: Choice?, explicit: Bool = false, isEnabled: () throws -> Bool) rethrows -> Bool {
+        if !explicit, choice == .skipped || choice == .enabled { return false }
+        return try !isEnabled()
+    }
 
-        if try start() == .needsAccessibility {
-            guard (openGuide() ?? confirmAccess()), try start() == .running else {
+    // Both the window and the terminal fallback save consent before starting
+    // the signed editor. Only a successful startup establishes readiness.
+    static func apply(enable: Bool, choice: Choice?, save: (Choice) throws -> Void,
+                      start: () throws -> Startup) throws -> Choice {
+        if let choice, choice != .pending { return choice }
+        guard enable else { try save(.skipped); return .skipped }
+        if choice == nil { try save(.pending) }
+        guard try start() == .running else { return .pending }
+        do { try save(.enabled) }
+        catch {
+            throw NotesError("editor_running_unrecorded", "The editor started and will run at login, but setup couldn’t save your choice.",
+                             hint: "Run 'notescli editor --login disable' to turn it off.")
+        }
+        return .enabled
+    }
+
+    static func run(choice: Choice?, ask: () -> Bool?, save: (Choice) throws -> Void,
+                    isEnabled: () throws -> Bool, openGuide: () throws -> Bool?, confirmAccess: () -> Bool,
+                    start: () throws -> Startup, show: (String) -> Void) throws {
+        guard try shouldOffer(choice: choice, isEnabled: isEnabled) else {
+            if choice == nil { try save(.enabled) }
+            return
+        }
+        guard let accepted = choice == .pending ? true : ask() else { return }
+        let result = try apply(enable: accepted, choice: choice, save: save, start: start)
+        if result == .skipped { return }
+        if result == .pending {
+            guard (try openGuide() ?? confirmAccess()),
+                  try apply(enable: true, choice: .pending, save: save, start: start) == .enabled else {
                 show("Editor setup is paused. Run 'notescli onboard' to resume.")
                 return
             }
         }
-        try save(.enabled)
         show("Editor enabled now and at login. Turn it off with 'notescli editor --login disable'.")
     }
 

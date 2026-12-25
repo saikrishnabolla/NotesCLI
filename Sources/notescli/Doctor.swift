@@ -87,10 +87,15 @@ struct Doctor: ParsableCommand {
 
     func validate() throws {
         if canary && !native { throw ValidationError("--canary requires --native") }
+        if canary && options.readOnly { throw ValidationError("--canary writes a test note and cannot run with --read-only.") }
+        if canary && options.backendName != "default" {
+            throw ValidationError("--canary writes to Apple Notes and requires the default backend.")
+        }
         if native && forAgent { throw ValidationError("--native cannot be combined with --for-agent") }
     }
 
     func run() throws {
+        if native || options.backendName != "fake" { try options.requireDefaultBackend() }
         if native {
             let doctor = NativeNotesWriter().doctor(forceContractProbe: true)
             if canary {
@@ -119,6 +124,19 @@ struct Doctor: ParsableCommand {
             return
         }
 
+        if !options.json {
+            guard !options.quiet else { return }
+            let report = agentReport()
+            for line in Self.guidance(report) { print(line) }
+            return
+        }
+        if options.backendName == "fake" {
+            var report = try counts(options.backends().reader).mapValues(String.init)
+            report["macOS"] = ProcessInfo.processInfo.operatingSystemVersionString
+            report["database_path"] = ""
+            for key in ["full_disk_access", "automation", "notes_app"] { report[key] = "not checked" }
+            return try Output.json(report)
+        }
         let path = noteStorePath
         let direct = directAccess(path)
         var report = [
@@ -134,17 +152,46 @@ struct Doctor: ParsableCommand {
             report["folders"] = String(try backend.reader.folders(account: nil).count)
             report["notes"] = String(try backend.reader.notes(NoteQuery()).count)
         } catch { report["backend_error"] = String(describing: error) }
-        if options.json { try Output.json(report) }
-        else { Output.table(["CHECK", "RESULT"], report.keys.sorted().map { [$0, report[$0]!] }) }
+        try Output.json(report)
+    }
+
+    static func guidance(_ report: AgentDoctorReport) -> [String] {
+        let access = report.access.effective
+        if access.source == "fake" {
+            return ["Sample library ready. Run 'notescli doctor' without --backend fake to check Apple Notes."]
+        }
+        if report.notesApp == "missing" {
+            return ["Apple Notes is missing. Restore the Notes app, open it once, then run 'notescli doctor' again."]
+        }
+        guard access.available else {
+            var lines = ["Notes CLI cannot read your notes yet."]
+            if access.errorCode == "notestore_missing" { lines.append("Open Apple Notes and let it finish downloading your notes.") }
+            if let code = access.errorCode, !["full_disk_access_denied", "notestore_missing"].contains(code) {
+                lines.append("Check failed: \(code). Run 'notescli doctor --for-agent --json' for details.")
+            }
+            lines.append("Run 'notescli onboard --window' to check permissions and try again.")
+            return lines
+        }
+        var lines = [access.fidelity == "limited" ? "Notes CLI can read plain text through Notes Automation." : "Notes CLI can read your notes."]
+        if let counts = report.inventory, let notes = counts["notes"], let folders = counts["folders"] {
+            lines.append("Found \(notes) notes in \(folders) folders.")
+        }
+        if access.fidelity == "limited" {
+            lines.append("For attachments, tags and formatting, run 'notescli onboard --window'.")
+        } else { lines.append("Try 'notescli list --limit 5'.") }
+        return lines
     }
 
     func agentReport() -> AgentDoctorReport {
-        let direct = directAccess(noteStorePath)
+        let sample = options.backendName == "fake"
+        let direct = sample
+            ? AccessProbe(available: true, status: "available", source: "fake", fidelity: "full", unavailableFields: [], errorCode: nil)
+            : directAccess(noteStorePath)
         let effective: AccessProbe
         var capabilityHost: AccessProbe?
         var inventory: [String: Int]?
 
-        if resolvedBackendName == "fake" {
+        if sample {
             do {
                 let reader = try options.backends().reader
                 inventory = try counts(reader)
@@ -181,19 +228,23 @@ struct Doctor: ParsableCommand {
         }
 
         var blockers: [String] = []
-        if !notesAppPresent { blockers.append("notes_app_missing") }
+        if !sample && !notesAppPresent { blockers.append("notes_app_missing") }
         if !effective.available { blockers.append(effective.errorCode ?? "notes_access_unavailable") }
         return AgentDoctorReport(
             schemaVersion: 1,
             readiness: AgentReadyState(ready: blockers.isEmpty, blockers: blockers),
             access: AccessReadiness(direct: direct, effective: effective, capabilityHost: capabilityHost),
-            automation: automationPermission(), notesApp: notesAppPresent ? "present" : "missing",
+            automation: sample ? "not checked" : automationPermission(), notesApp: sample ? "not checked" : (notesAppPresent ? "present" : "missing"),
             inventory: inventory, permissions: permissionReadiness(direct: direct)
         )
     }
 
     private func permissionReadiness(direct: AccessProbe) -> AgentPermissionReadiness {
-        AgentPermissionReadiness(
+        if direct.source == "fake" {
+            let skipped = PermissionProbe(status: "not checked", required: false)
+            return AgentPermissionReadiness(fullDiskAccess: skipped, notesAutomation: skipped, speechRecognition: skipped, camera: skipped)
+        }
+        return AgentPermissionReadiness(
             fullDiskAccess: PermissionProbe(status: direct.available ? "authorized" : direct.status, required: true),
             notesAutomation: PermissionProbe(status: automationPermission(), required: true),
             speechRecognition: PermissionProbe(status: speechStatus(), required: false),
@@ -222,7 +273,7 @@ struct Doctor: ParsableCommand {
     }
 
     private func capabilityHostAccess() -> (probe: AccessProbe, inventory: [String: Int]?)? {
-        guard CapabilityHostRouting.usesHost(backend: resolvedBackendName) else { return nil }
+        guard CapabilityHostRouting.usesHost(backend: options.backendName) else { return nil }
         do {
             let captured = try CapabilityHostClient.capture(arguments: ["doctor", "--for-agent", "--json"])
             guard captured.exitCode == 0 else {
@@ -237,10 +288,6 @@ struct Doctor: ParsableCommand {
             return (AccessProbe(available: false, status: "unavailable", source: "capability_host",
                                 fidelity: "none", unavailableFields: [], errorCode: "capability_host_probe_failed"), nil)
         }
-    }
-
-    private var resolvedBackendName: String {
-        options.backend ?? ProcessInfo.processInfo.environment["NOTESCLI_BACKEND"] ?? "default"
     }
 
     private var noteStorePath: URL {

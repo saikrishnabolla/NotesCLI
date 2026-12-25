@@ -184,8 +184,16 @@ enum NativeBodyIntegrity {
 
 public final class NativeNotesWriter: NotesNativeWriting {
     fileprivate let lock = NSRecursiveLock()
+    fileprivate struct Review {
+        let expected: NativeWriteExpectation
+        let reader: any NotesReading
+        var checkedStoreRevision: String?
+        var createdAttachmentIDs = Set<String>()
+    }
+
     struct Operation {
         let id: String
+        fileprivate var review: Review?
         var committed = false
         var noteID: String?
         var folderID: String?
@@ -199,6 +207,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
     fileprivate let operationID: () -> String
     fileprivate let contextProvider: () throws -> NSManagedObjectContext
     fileprivate let contractProvider: () -> NativeContractReport
+    private let reviewReader: () throws -> any NotesReading
     fileprivate let serializesProductionWrites: Bool
 
     public convenience init() {
@@ -209,10 +218,12 @@ public final class NativeNotesWriter: NotesNativeWriting {
     }
     init(operationID: @escaping () -> String, contextProvider: @escaping () throws -> NSManagedObjectContext,
          contractProvider: @escaping () -> NativeContractReport = { NativeContractProbe.live() },
+         reviewReader: @escaping () throws -> any NotesReading = { try LiveSQLiteNotesStore(deferred: true) },
          serializesProductionWrites: Bool = false) {
         self.operationID = operationID
         self.contextProvider = contextProvider
         self.contractProvider = contractProvider
+        self.reviewReader = reviewReader
         self.serializesProductionWrites = serializesProductionWrites
     }
 
@@ -277,7 +288,31 @@ public final class NativeNotesWriter: NotesNativeWriting {
         }
     }
 
-    func performWrite(features: Set<NativeContractFeature>,
+    private func withWriteExpectation<T>(_ expected: NativeWriteExpectation?, in context: NSManagedObjectContext,
+                                         _ body: () throws -> T) throws -> T {
+        guard let expected else { return try body() }
+        operation?.review = Review(expected: expected, reader: try reviewReader())
+        // A save racing the last read must fail instead of merging over the other writer.
+        let previousPolicy = context.mergePolicy
+        context.mergePolicy = NSMergePolicy(merge: .errorMergePolicyType)
+        // Notes can save media before our explicit save. This observer runs synchronously
+        // on the context queue, inside this operation, including on the failure path.
+        let writer = UnsafeSendableBox(value: self)
+        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave,
+                                                               object: context, queue: nil) { _ in
+            writer.value.operation?.committed = true
+            writer.value.operation?.noteID = expected.noteID
+            writer.value.operation?.review?.checkedStoreRevision = nil
+        }
+        defer {
+            NotificationCenter.default.removeObserver(observer)
+            context.mergePolicy = previousPolicy
+        }
+        do { return try body() }
+        catch { context.rollback(); throw error }
+    }
+
+    func performWrite(features: Set<NativeContractFeature>, expected: NativeWriteExpectation? = nil,
                       _ body: (NSManagedObjectContext) throws -> NativeWriteResult) throws -> NativeWriteResult {
         try requireContract(features)
         let lease = try writeLease(); defer { lease?.release() }
@@ -288,7 +323,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         do {
             return try performContext { context in
                 prepareOperationContext(context)
-                return try body(context)
+                return try withWriteExpectation(expected, in: context) { try body(context) }
             }
         } catch {
             guard let operation, operation.committed else { throw error }
@@ -342,7 +377,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         }
     }
 
-    fileprivate func performAttachmentWrite(features: Set<NativeContractFeature>,
+    fileprivate func performAttachmentWrite(features: Set<NativeContractFeature>, expected: NativeWriteExpectation? = nil,
                                             _ body: (NSManagedObjectContext) throws -> NativeAttachmentResult) throws -> NativeAttachmentResult {
         try requireContract(features)
         let lease = try writeLease(); defer { lease?.release() }
@@ -353,7 +388,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         do {
             return try performContext { context in
                 prepareOperationContext(context)
-                return try body(context)
+                return try withWriteExpectation(expected, in: context) { try body(context) }
             }
         } catch {
             guard let operation, operation.committed else { throw error }
@@ -469,8 +504,17 @@ public final class NativeNotesWriter: NotesNativeWriting {
         catch { throw NotesError("native_read_failed", "Could not read \(entity): \(error.localizedDescription)") }
     }
 
+    /// A resolved ID must never match another note's title, even if the original disappears.
+    func noteByID(_ noteID: String, in context: NSManagedObjectContext) throws -> NSManagedObject {
+        try note("id:" + noteID, in: context)
+    }
+
     fileprivate func note(_ ref: String, in context: NSManagedObjectContext) throws -> NSManagedObject {
-        if ref.hasPrefix("x-coredata://"), let url = URL(string: ref),
+        // MCP has already resolved the review target. Its ID must never be matched as a title.
+        let ref = operation?.review?.expected.noteID == ref ? "id:" + ref : ref
+        let uri: String
+        if case .identifier(let value, _) = NoteReference.parse(ref) { uri = value } else { uri = ref }
+        if uri.hasPrefix("x-coredata://"), let url = URL(string: uri),
            let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
            let object = try? context.existingObject(with: objectID), object.entity.name == "ICNote" { return object }
         func primaryKeyNote(_ number: Int) -> NSManagedObject? {
@@ -586,7 +630,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         let noteID = id(note)
         let loadedDate = value(note, "modificationDate") as? Date
         let snapshot: NoteSummary
-        do { snapshot = try SQLiteNotesStore(refresh: true).summary(noteID) }
+        do { snapshot = try SQLiteNotesStore(refresh: true).summary("id:" + noteID) }
         catch { throw NotesError("native_read_failed", "Could not compare the note with a fresh snapshot: \(error.localizedDescription)") }
         guard loadedDate != snapshot.modified else { return }
         let loadedBody = protectsBody ? try body(note) : nil
@@ -598,6 +642,61 @@ public final class NativeNotesWriter: NotesNativeWriting {
             loadedTarget: loadedBody,
             refreshedTarget: loadedBody == nil ? nil : try body(note)
         )
+    }
+
+    @discardableResult
+    fileprivate func prepareEdit(_ note: NSManagedObject, allowShared: Bool) throws -> Note? {
+        try guardWritable(note, allowShared: allowShared)
+        guard let current = try checkReviewedNote(note) else {
+            try refreshIfStale(note)
+            return nil
+        }
+        try require(["identifier", "modificationDate"], of: note)
+        guard value(note, "modificationDate") as? Date == current.summary.modified else {
+            throw NotesError("stale_note", "The native note is out of date.")
+        }
+        return current
+    }
+
+    /// Compare the actual Core Data object and a fresh, persisted note to the same review.
+    /// An ID-only lookup cannot fall back to another note's title if the original disappears.
+    @discardableResult
+    fileprivate func checkReviewedNote(_ note: NSManagedObject, ifChanged: Bool = false) throws -> Note? {
+        guard let review = operation?.review else { return nil }
+        guard let context = note.managedObjectContext else { throw NotesError("stale_note", "The native note is detached.") }
+        let folder = value(note, "folder") as? NSManagedObject
+        try review.expected.requireTarget(noteID: id(note), folderID: folder.map(id))
+        // Rendering can take time and can save individual files. Between the initial
+        // check and the final save, decode the note again only if the store changed.
+        let source = review.reader as? any IndexSnapshotSource
+        for _ in 0..<2 {
+            let version = try source?.indexRevision()
+            if ifChanged, let version, version == review.checkedStoreRevision { return nil }
+            // A media save may leave the note body and its folder chain untouched.
+            // Ask Core Data to check their versions even when we didn't edit them.
+            context.detectConflicts(for: note)
+            if let data = value(note, "noteData") as? NSManagedObject, !data.isInserted {
+                context.detectConflicts(for: data)
+            }
+            var ancestor = folder
+            while let item = ancestor {
+                context.detectConflicts(for: item)
+                ancestor = value(item, "parent") as? NSManagedObject
+            }
+            let current = try review.reader.noteForWriteCheck(id: review.expected.noteID)
+            try review.expected.requireRevision(current, savedMediaIDs: operation?.committed == true ? review.createdAttachmentIDs : [])
+            guard try source?.indexRevision() == version else { continue }
+            operation?.review?.checkedStoreRevision = version
+            return current
+        }
+        throw NotesError("snapshot_busy", "Notes kept changing while the reviewed note was being checked.")
+    }
+
+    func addAttachment(to note: NSManagedObject, _ create: () throws -> String) throws -> String {
+        try checkReviewedNote(note, ifChanged: true)
+        let id = try create()
+        operation?.review?.createdAttachmentIDs.insert(id)
+        return id
     }
 
     fileprivate func body(_ note: NSManagedObject) throws -> NSAttributedString {
@@ -669,19 +768,32 @@ public final class NativeNotesWriter: NotesNativeWriting {
         }
     }
 
-    fileprivate func save(_ context: NSManagedObjectContext, notes: [NSManagedObject]) throws {
+    func commitChanges(_ context: NSManagedObjectContext, notes: [NSManagedObject]) throws {
         do {
             try validateBodiesBeforeSave(notes)
+            if operation?.review != nil {
+                guard notes.count == 1 else { throw NotesError("stale_note", "Expected one reviewed note.") }
+                try checkReviewedNote(notes[0])
+            }
             try NCNotesRuntime.save(context)
         } catch let error as NotesError {
             context.rollback()
             throw error
         } catch {
             context.rollback()
+            let failure = error as NSError
+            if operation?.review != nil, failure.domain == NSCocoaErrorDomain,
+               failure.code == NSManagedObjectMergeError || failure.code == NSPersistentStoreSaveConflictsError {
+                throw NotesError("stale_note", "Notes changed the note during the save.")
+            }
             throw nativeError(error)
         }
         operation?.committed = true
         operation?.noteID = notes.first.map(id)
+    }
+
+    fileprivate func save(_ context: NSManagedObjectContext, notes: [NSManagedObject]) throws {
+        try commitChanges(context, notes: notes)
         for note in notes { try sync(note) }
         context.refreshAllObjects()
     }
@@ -700,7 +812,24 @@ public final class NativeNotesWriter: NotesNativeWriting {
 
     fileprivate func sync(_ note: NSManagedObject) throws {
         guard let folder = value(note, "folder") as? NSManagedObject else { throw NotesError("native_sync_failed", "The note has no folder.") }
-        let script = "on run argv\ntell application \"Notes\" to move note id (item 1 of argv) to folder id (item 2 of argv)\nend run"
+        let script: String
+        if let review = operation?.review {
+            // Sync uses a move to the same folder. A move by someone else after our
+            // commit must stop this request, even if Notes launches slowly.
+            try review.expected.requireTarget(noteID: id(note), folderID: id(folder))
+            try review.expected.requireLocation(review.reader.summary("id:\(review.expected.noteID)"))
+            script = """
+            on run argv
+                tell application "Notes"
+                    set targetNote to note id (item 1 of argv)
+                    if (id of container of targetNote) is not (item 2 of argv) then error "The note moved before sync."
+                    move targetNote to folder id (item 2 of argv)
+                end tell
+            end run
+            """
+        } else {
+            script = "on run argv\ntell application \"Notes\" to move note id (item 1 of argv) to folder id (item 2 of argv)\nend run"
+        }
         let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", script, "--", note.objectID.uriRepresentation().absoluteString, folder.objectID.uriRepresentation().absoluteString]
         let stderr = Pipe(); process.standardOutput = FileHandle.nullDevice; process.standardError = stderr
@@ -730,7 +859,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             for attempt in 0..<12 {
                 if attempt > 0 { Thread.sleep(forTimeInterval: 0.5) }
                 do {
-                    let note = try SQLiteNotesStore(refresh: true).note(noteID)
+                    let note = try SQLiteNotesStore(refresh: true).note("id:" + noteID)
                     sqliteReadSucceeded = true
                     if let evidence = sqlite(note) { sqliteEvidence = evidence; break }
                 } catch { sqliteError = error }
@@ -788,12 +917,13 @@ public final class NativeNotesWriter: NotesNativeWriting {
     }
 
     fileprivate func mutateBody(_ ref: String, context: NSManagedObjectContext, allowShared: Bool, edit: (NSManagedObject, NCBodyEditor, NSAttributedString) throws -> Void) throws -> (NSManagedObject, NSAttributedString) {
-        let note = try note(ref, in: context); try guardWritable(note, allowShared: allowShared); try refreshIfStale(note)
+        let note = try note(ref, in: context)
+        try prepareEdit(note, allowShared: allowShared)
         do {
             let editor = try NCBodyEditor(note: note), original = editor.original
             try edit(note, editor, original)
             try editor.finish(); try save(context, notes: [note])
-            let refreshed = try self.note(id(note), in: context)
+            let refreshed = try noteByID(id(note), in: context)
             return (refreshed, try body(refreshed))
         } catch let error as NotesError { context.rollback(); throw error }
         catch { context.rollback(); throw nativeError(error) }
@@ -860,7 +990,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         for attempt in 0..<12 {
             if attempt > 0 { Thread.sleep(forTimeInterval: 0.5) }
             context.refreshAllObjects()
-            after = try checklist(try self.note(receipt.noteID, in: context))
+            after = try checklist(noteByID(receipt.noteID, in: context))
             nativeMatches = receipt.selected.allSatisfy {
                 NativeVerificationRules.checklistItem(after, expected: $0, done: receipt.expectedDone)
             }
@@ -917,7 +1047,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             }
             try editor.finish(); try save(context, notes: [note])
         } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let left = try checklist(try self.note(id(note), in: context))
+        let left = try checklist(noteByID(id(note), in: context))
         return result(id(note), native: ["deleted": "\(items.count)", "remainingCompleted": "\(left.filter(\.done).count)"],
                       sqlite: { n in n.document?.runs.contains(where: { $0.paragraph?.kind == .checklist && $0.paragraph?.checked == true }) == false ? ["remainingCompleted": "0"] : nil })
         }
@@ -927,7 +1057,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         try performWrite(features: [.core]) { context in
         let note = try note(ref, in: context); try guardWritable(note, allowShared: allowShared); try refreshIfStale(note, protectsBody: false)
         do { try NCNotesRuntime.setPinned(pinned, note: note); try save(context, notes: [note]) } catch { context.rollback(); throw nativeError(error) }
-        let fresh = try self.note(id(note), in: context), state = value(fresh, "isPinned") as? Bool == true
+        let fresh = try noteByID(id(note), in: context), state = value(fresh, "isPinned") as? Bool == true
         return result(id(note), native: ["pinned": "\(state)"], nativeVerified: state == pinned,
                       sqlite: { $0.summary.isPinned == pinned ? ["pinned": "\(pinned)"] : nil })
         }
@@ -945,7 +1075,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                              label: "Quick Note state")
         do { try NCNotesRuntime.setSystemPaper(enabled, note: note); try save(context, notes: [note]) }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let fresh = try self.note(id(note), in: context), state = value(fresh, "isSystemPaper") as? Bool
+        let fresh = try noteByID(id(note), in: context), state = value(fresh, "isSystemPaper") as? Bool
         return result(id(note), native: ["isSystemPaper": String(state == true)], nativeVerified: state == enabled,
                       sqlite: { $0.summary.isSystemPaper == enabled ? ["isSystemPaper": String(enabled)] : nil },
                       mismatch: "The persisted Quick Note state did not match.")
@@ -1044,7 +1174,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         if rows.isEmpty {
             let tagged = (try? SQLiteNotesStore(refresh: true).notes(NoteQuery(tag: name))) ?? []
             for summary in tagged {
-                guard let taggedNote = try? note(summary.id.uuid, in: context) else { continue }
+                guard let taggedNote = try? note(summary.id.reference, in: context) else { continue }
                 for (attachment, _) in try inlineMatches(taggedNote, type: "com.apple.notes.inlinetextattachment.hashtag", label: nil) {
                     for (key, relationship) in attachment.entity.relationshipsByName where relationship.destinationEntity?.name == "ICHashtag" {
                         if let object = value(attachment, key) as? NSManagedObject { rows.append(object) }
@@ -1283,7 +1413,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             guard allowShared else { throw NotesError("shared_write_refused", "Creating a mention changes a shared note. Pass --allow-shared.") }
         }
         if case .mention(let text, let requestedIdentity) = resolvedRequest {
-            let summary = try SQLiteNotesStore(refresh: true).summary(id(note))
+            let summary = try SQLiteNotesStore(refresh: true).summary("id:" + id(note))
             let allIdentity: String?
             if requestedIdentity.caseInsensitiveCompare("all") == .orderedSame ||
                 requestedIdentity.caseInsensitiveCompare("@all") == .orderedSame {
@@ -1312,7 +1442,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             try insertMarker(editor, original: editor.original, id: attachmentID, type: kind as String? ?? "public.data", position: position)
             try editor.finish(); try save(context, notes: [note])
         } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let fresh = try self.note(id(note), in: context), placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID }
+        let fresh = try noteByID(id(note), in: context), placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID }
         return result(id(note), native: ["attachmentID": attachmentID, "type": kind as String? ?? ""], nativeVerified: placements.count == 1,
                       sqlite: { decoded in
             guard let attachment = decoded.attachments.first(where: { $0.id == attachmentID }) else { return nil }
@@ -1677,7 +1807,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 context.rollback()
                 throw (error as? NotesError) ?? nativeError(error)
             }
-            let fresh = try self.note(id(note), in: context)
+            let fresh = try noteByID(id(note), in: context)
             let placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID }.count
             let attachment = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@", attachmentID), in: context, limit: 1).first
             let decodedStrokes = try attachment.map(readBackStrokes) ?? []
@@ -1722,7 +1852,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 context.rollback()
                 throw (error as? NotesError) ?? nativeError(error)
             }
-            let fresh = try self.note(id(note), in: context)
+            let fresh = try noteByID(id(note), in: context)
             let placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID }.count
             let attachment = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@", attachmentID),
                                        in: context, limit: 1).first
@@ -1752,7 +1882,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 }
                 return nil
             }
-            guard let attachments = try? SQLiteNotesStore(refresh: true).attachments(noteID),
+            guard let attachments = try? SQLiteNotesStore(refresh: true).attachments("id:" + noteID),
                   let attachment = find(attachmentID, in: attachments),
                   let path = attachment.filePath,
                   let hash = try? FrozenAttachmentInput.hash(file: URL(fileURLWithPath: path)) else { continue }
@@ -1791,21 +1921,32 @@ public final class NativeNotesWriter: NotesNativeWriting {
     }
 
     public func insertFrozenFile(_ ref: String, frozen: FrozenAttachmentInput, position: Int?, imageView: String?, allowShared: Bool) throws -> NativeAttachmentResult {
-        try performAttachmentWrite(features: [.core]) { context in
-        let note = try note(ref, in: context); try guardWritable(note, allowShared: allowShared); try refreshIfStale(note)
+        try insertFrozenFile(ref, frozen: frozen, position: position, imageView: imageView, allowShared: allowShared, expected: nil)
+    }
+
+    public func insertFrozenFile(_ ref: String, frozen: FrozenAttachmentInput, position: Int?, imageView: String?,
+                                 allowShared: Bool, expected: NativeWriteExpectation?) throws -> NativeAttachmentResult {
+        try performAttachmentWrite(features: [.core], expected: expected) { context in
+        let note = try note(ref, in: context)
+        try prepareEdit(note, allowShared: allowShared)
         var attachmentID = "", kind: NSString?, at = 0
         do {
             let editor = try NCBodyEditor(note: note); try editor.prepare(["insert"]); at = position ?? editor.original.length
             if imageView != nil { try NCNotesRuntime.requireInstanceSelectors(["setPreferredViewSize:"], className: "ICAttachment") }
-            attachmentID = try NCNotesRuntime.addFile(frozen.url, to: note, title: frozen.sourceName, type: &kind)
+            attachmentID = try addAttachment(to: note) {
+                try NCNotesRuntime.addFile(frozen.url, to: note, title: frozen.sourceName, type: &kind)
+            }
             operation?.attachmentID = attachmentID
             operation?.attachmentType = kind as String? ?? "public.data"
             operation?.attachmentPosition = at
             guard let attachment = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@", attachmentID), in: context, limit: 1).first else { throw NotesError("attachment_not_found", "Notes created no attachment record.") }
             if let imageView { guard ["small", "large"].contains(imageView) else { throw NotesError("invalid_image_view", "Use small or large.") }; try NCNotesRuntime.setPreferredImageSize(imageView, attachment: attachment) }
-            try insertMarker(editor, original: editor.original, id: attachmentID, type: kind as String? ?? "public.data", position: position); try editor.finish(); try save(context, notes: [note])
+            try checkReviewedNote(note, ifChanged: true)
+            try insertMarker(editor, original: editor.original, id: attachmentID, type: kind as String? ?? "public.data", position: position)
+            try editor.finish()
+            try save(context, notes: [note])
         } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let count = attachmentMarkers(try body(try self.note(id(note), in: context))).filter { $0.2 == attachmentID }.count
+        let count = attachmentMarkers(try body(noteByID(id(note), in: context))).filter { $0.2 == attachmentID }.count
         let stored = storedAttachmentHash(noteID: id(note), attachmentID: attachmentID, expected: frozen.sha256)
         let native = ["attachmentID": attachmentID, "placements": "\(count)", "sourceSHA256": frozen.sha256, "storedSHA256": stored ?? ""]
         let write = result(id(note), native: native,
@@ -2004,7 +2145,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 throw (error as? NotesError) ?? nativeError(error)
             }
         }, readback: { context, receipt in
-            let fresh = try self.note(receipt.noteID, in: context)
+            let fresh = try noteByID(receipt.noteID, in: context)
             let markers = attachmentMarkers(try body(fresh)).filter { $0.2 == receipt.attachmentID }
             let parents = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@ AND note == %@", receipt.attachmentID, fresh), in: context)
             let children = try fetch("ICAttachment", predicate: NSPredicate(format: "parentAttachment.identifier == %@", receipt.attachmentID), in: context)
@@ -2098,7 +2239,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                position: before.count, sourcePages: sourcePages,
                                existingPageIDs: before)
         }, readback: { context, receipt in
-            let fresh = try self.note(receipt.noteID, in: context)
+            let fresh = try noteByID(receipt.noteID, in: context)
             let markers = attachmentMarkers(try body(fresh)).filter { $0.2 == receipt.attachmentID }
             let parents = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND note == %@", receipt.attachmentID, fresh), in: context)
@@ -2233,7 +2374,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             guard !state.hasMarkup, !state.hasEmbeddedMarkup else {
                 throw NotesError("scan_crop_markup_unproven", "Edge detection is refused for marked-up pages until markup alignment is proven.")
             }
-            let target = try note(state.noteID, in: context)
+            let target = try noteByID(state.noteID, in: context)
             let pages = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND parentAttachment.identifier == %@ AND parentAttachment.note == %@ AND markedForDeletion == NO",
                 pageID, attachmentID, target), in: context)
@@ -2248,7 +2389,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
     public func scanPageImage(_ ref: String, attachmentID: String, pageID: String) throws -> FrozenAttachmentInput {
         try performRead { context in
             let state = try scanPageState(ref, attachmentID: attachmentID, pageID: pageID, in: context)
-            let target = try note(state.noteID, in: context)
+            let target = try noteByID(state.noteID, in: context)
             let pages = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND parentAttachment.identifier == %@ AND parentAttachment.note == %@ AND markedForDeletion == NO",
                 pageID, attachmentID, target), in: context)
@@ -2290,7 +2431,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             guard expectationMatches else {
                 throw NotesError("scan_state_conflict", "The scanned document changed after its preimage was read.")
             }
-            let target = try note(before.noteID, in: context)
+            let target = try noteByID(before.noteID, in: context)
             try guardWritable(target, allowShared: allowShared)
             guard let gallery = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND note == %@ AND markedForDeletion == NO", attachmentID, target), in: context, limit: 1).first else {
@@ -2339,7 +2480,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 do {
                     if context.hasChanges { context.rollback() }
                     context.refreshAllObjects()
-                    let current = try scanPageState(before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
+                    let current = try scanPageState("id:" + before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
                     operation?.committed = current != before
                 } catch {
                     // If readback itself fails, retain the conservative do-not-retry outcome.
@@ -2348,7 +2489,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 throw nativeError(mutationError)
             }
             context.refreshAllObjects()
-            let after = try scanPageState(before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
+            let after = try scanPageState("id:" + before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
             func cropText(_ value: ScanCrop?) -> String {
                 guard let value else { return "" }
                 return "\(value.bottomLeft.x),\(value.bottomLeft.y);\(value.bottomRight.x),\(value.bottomRight.y);\(value.topLeft.x),\(value.topLeft.y);\(value.topRight.x),\(value.topRight.y)"
@@ -2412,7 +2553,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         let expectedHash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return try performWrite(features: [.scans, .markup]) { context in
             let before = try scanPageState(ref, attachmentID: attachmentID, pageID: pageID, in: context)
-            let target = try note(before.noteID, in: context)
+            let target = try noteByID(before.noteID, in: context)
             try guardWritable(target, allowShared: allowShared)
             guard let gallery = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND note == %@ AND markedForDeletion == NO", attachmentID, target
@@ -2445,7 +2586,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 throw nativeError(error)
             }
             context.refreshAllObjects()
-            let after = try scanPageState(before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
+            let after = try scanPageState("id:" + before.noteID, attachmentID: attachmentID, pageID: pageID, in: context)
             return result(before.noteID,
                           native: ["attachmentID": attachmentID, "pageID": pageID,
                                    "hasMarkup": String(after.hasMarkup), "sha256": expectedHash],
@@ -2453,7 +2594,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                           sqlite: { decoded in
                 guard decoded.attachments.first(where: { $0.id == attachmentID })?
                     .childAttachments?.first(where: { $0.id == pageID })?.scanHasMarkup == true,
-                      let stored = try? SQLiteNotesStore(refresh: true).scanMarkupPayloads(decoded.summary.id.uuid)[pageID],
+                      let stored = try? SQLiteNotesStore(refresh: true).scanMarkupPayloads(decoded.summary.id.reference)[pageID],
                       decoded.attachments.first(where: { $0.id == attachmentID })?
                         .childAttachments?.first(where: { $0.id == pageID })?.scanHasEmbeddedMarkup == embedded,
                       SHA256.hash(data: stored).map({ String(format: "%02x", $0) }).joined() == expectedHash else {
@@ -2537,9 +2678,10 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                               input: AttachmentMarkupAnnotationInput,
                                               allowShared: Bool) throws -> NativeWriteResult {
         let metadata = try attachmentMarkupMetadata(ref, attachmentID: attachmentID)
-        let existing = metadata.hasMarkup ? try attachmentMarkupData(ref, attachmentID: attachmentID).data : nil
+        let noteRef = "id:" + metadata.noteID
+        let existing = metadata.hasMarkup ? try attachmentMarkupData(noteRef, attachmentID: attachmentID).data : nil
         let payload = try AttachmentMarkupArchive.adding(input, to: existing)
-        return try setAttachmentMarkup(ref, attachmentID: attachmentID, payload: payload,
+        return try setAttachmentMarkup(noteRef, attachmentID: attachmentID, payload: payload,
                                        embedded: metadata.embedded, allowShared: allowShared)
     }
 
@@ -2547,11 +2689,12 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                                  identifier: String,
                                                  allowShared: Bool) throws -> NativeWriteResult {
         let exported = try attachmentMarkupData(ref, attachmentID: attachmentID)
+        let noteRef = "id:" + exported.metadata.noteID
         if let payload = try AttachmentMarkupArchive.removing(identifier, from: exported.data) {
-            return try setAttachmentMarkup(ref, attachmentID: attachmentID, payload: payload,
+            return try setAttachmentMarkup(noteRef, attachmentID: attachmentID, payload: payload,
                                            embedded: exported.metadata.embedded, allowShared: allowShared)
         }
-        return try clearAttachmentMarkup(ref, attachmentID: attachmentID, allowShared: allowShared)
+        return try clearAttachmentMarkup(noteRef, attachmentID: attachmentID, allowShared: allowShared)
     }
 
     public func renderAttachmentMarkup(_ ref: String, attachmentID: String) throws -> Data {
@@ -2561,7 +2704,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             guard let url = value(object, "fileURL") as? URL else {
                 throw NotesError("attachment_file_unavailable", "The attachment file is unavailable for rendering.")
             }
-            let data = try attachmentMarkupExport(id(target), attachmentID: attachmentID, in: context).data
+            let data = try attachmentMarkupExport("id:" + id(target), attachmentID: attachmentID, in: context).data
             return try AttachmentMarkupArchive.renderedPNG(data: data, baseImageURL: url)
         }
     }
@@ -2623,7 +2766,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 context.rollback()
                 throw nativeError(error)
             }
-            let fresh = try self.note(id(target), in: context)
+            let fresh = try noteByID(id(target), in: context)
             let storedAttachment = try attachmentMarkupObject(canonicalAttachmentID, note: fresh, in: context)
             let stored = value(storedAttachment, "markupModelData") as? Data
             let storedEmbedded = (value(storedAttachment, "hasMarkupData") as? NSNumber)?.boolValue ?? false
@@ -2646,7 +2789,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 sqlite: { decoded in
                     let actual = decoded.attachments.first { $0.id.caseInsensitiveCompare(canonicalAttachmentID) == .orderedSame }
                     let sqlitePayload = try? SQLiteNotesStore(refresh: true)
-                        .scanMarkupPayloads(decoded.summary.id.uuid)[canonicalAttachmentID]
+                        .scanMarkupPayloads(decoded.summary.id.reference)[canonicalAttachmentID]
                     if payload == nil {
                         guard let actual,
                               (actual.markupDataBytes ?? 0) == 0,
@@ -2699,11 +2842,12 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                     payload: FrozenAttachmentMarkup, embedded: Bool,
                                     allowShared: Bool) throws -> NativeWriteResult {
         let metadata = try attachmentMarkupMetadata(ref, attachmentID: attachmentID)
+        let noteRef = "id:" + metadata.noteID
         if AttachmentMarkupPolicy.embedsInMedia(metadata.typeUTI) {
-            return try embeddedAttachmentMarkupMutation(ref, attachmentID: attachmentID,
+            return try embeddedAttachmentMarkupMutation(noteRef, attachmentID: attachmentID,
                                                         payload: payload, allowShared: allowShared)
         }
-        return try mutateAttachmentMarkup(ref, attachmentID: attachmentID, payload: payload,
+        return try mutateAttachmentMarkup(noteRef, attachmentID: attachmentID, payload: payload,
                                           embedded: embedded, allowShared: allowShared)
     }
 
@@ -2719,11 +2863,12 @@ public final class NativeNotesWriter: NotesNativeWriting {
     public func clearAttachmentMarkup(_ ref: String, attachmentID: String,
                                       allowShared: Bool) throws -> NativeWriteResult {
         let metadata = try attachmentMarkupMetadata(ref, attachmentID: attachmentID)
+        let noteRef = "id:" + metadata.noteID
         if metadata.embedded && AttachmentMarkupPolicy.embedsInMedia(metadata.typeUTI) {
-            return try embeddedAttachmentMarkupMutation(ref, attachmentID: attachmentID,
+            return try embeddedAttachmentMarkupMutation(noteRef, attachmentID: attachmentID,
                                                         payload: nil, allowShared: allowShared)
         }
-        return try mutateAttachmentMarkup(ref, attachmentID: attachmentID, payload: nil,
+        return try mutateAttachmentMarkup(noteRef, attachmentID: attachmentID, payload: nil,
                                           embedded: false, allowShared: allowShared)
     }
 
@@ -2807,7 +2952,8 @@ public final class NativeNotesWriter: NotesNativeWriting {
             throw NotesError("scan_state_conflict", "The scanned document changed after its preimage was read.")
         }
         let index = before.pageIDs.firstIndex(of: pageID)!
-        let appended = try appendScanPages(before.noteID, attachmentID: attachmentID, pages: [page],
+        let noteRef = "id:" + before.noteID
+        let appended = try appendScanPages(noteRef, attachmentID: attachmentID, pages: [page],
                                            expectedPageIDs: before.pageIDs, allowShared: allowShared)
         guard let newPageID = appended.pageAttachmentIDs.first else {
             throw NotesError("scan_replace_failed", "Notes did not return the replacement page ID.")
@@ -2815,16 +2961,16 @@ public final class NativeNotesWriter: NotesNativeWriting {
         var order = before.pageIDs + [newPageID]
         do {
             if index != order.count - 1 {
-                _ = try moveScanPage(before.noteID, attachmentID: attachmentID, pageID: newPageID,
+                _ = try moveScanPage(noteRef, attachmentID: attachmentID, pageID: newPageID,
                                      toIndex: index, expectedPageIDs: order, allowShared: allowShared)
                 order.removeLast()
                 order.insert(newPageID, at: index)
             }
             if before.filter != .photo {
-                _ = try setScanFilter(before.noteID, attachmentID: attachmentID, pageID: newPageID,
+                _ = try setScanFilter(noteRef, attachmentID: attachmentID, pageID: newPageID,
                                       filter: before.filter, expectedCurrent: .photo, allowShared: allowShared)
             }
-            let deleted = try deleteScanPage(before.noteID, attachmentID: attachmentID, pageID: pageID,
+            let deleted = try deleteScanPage(noteRef, attachmentID: attachmentID, pageID: pageID,
                                              expectedPageIDs: order, allowShared: allowShared)
             let finalOrder = order.filter { $0 != pageID }
             return NativeScanPageReplacementResult(
@@ -2832,7 +2978,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 pageIDs: finalOrder, write: deleted
             )
         } catch {
-            _ = try? deleteScanPage(before.noteID, attachmentID: attachmentID, pageID: newPageID,
+            _ = try? deleteScanPage(noteRef, attachmentID: attachmentID, pageID: newPageID,
                                     expectedPageIDs: nil, allowShared: allowShared)
             throw error
         }
@@ -2848,10 +2994,11 @@ public final class NativeNotesWriter: NotesNativeWriting {
         guard !state.hasMarkup, !state.hasEmbeddedMarkup else {
             throw NotesError("scan_correction_markup_unproven", "Perspective correction is refused for marked-up pages.")
         }
+        let noteRef = "id:" + state.noteID
         let corrected = try ScanCorrection.correctedPage(scanPageImage(
-            state.noteID, attachmentID: attachmentID, pageID: pageID
+            noteRef, attachmentID: attachmentID, pageID: pageID
         ))
-        return try replaceScanPage(state.noteID, attachmentID: attachmentID, pageID: pageID,
+        return try replaceScanPage(noteRef, attachmentID: attachmentID, pageID: pageID,
                                    page: corrected, expectedPageIDs: expectedPageIDs ?? state.pageIDs,
                                    allowShared: allowShared)
     }
@@ -2868,7 +3015,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             guard before.pageIDs.count > 1 else {
                 throw NotesError("scan_last_page_refused", "Refusing to delete the only page in a scanned document.")
             }
-            let target = try note(before.noteID, in: context)
+            let target = try noteByID(before.noteID, in: context)
             try guardWritable(target, allowShared: allowShared)
             guard let gallery = try fetch("ICAttachment", predicate: NSPredicate(
                 format: "identifier == %@ AND note == %@ AND markedForDeletion == NO", attachmentID, target), in: context, limit: 1).first else {
@@ -2985,7 +3132,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 context.refreshAllObjects()
                 restoredOrder = try NCNotesRuntime.galleryPageIdentifiers(in: refreshedGallery)
             }
-            let after = try scanPageState(noteID, attachmentID: attachmentID, pageID: pageID, in: context)
+            let after = try scanPageState("id:" + noteID, attachmentID: attachmentID, pageID: pageID, in: context)
             var expectedOrder = order
             expectedOrder.insert(pageID, at: toIndex)
             return result(noteID,
@@ -3193,7 +3340,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 createdAttachmentID = ""
                 return try rollBackCreatedNote(createdNoteID, after: error, in: context)
             }
-            let fresh = try self.note(noteID, in: context)
+            let fresh = try noteByID(noteID, in: context)
             let placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID }.count
             let attachment = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@ AND note == %@", attachmentID, fresh), in: context, limit: 1).first
             let decodedStrokes = try attachment.map(readBackStrokes) ?? []
@@ -3291,7 +3438,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 context.rollback()
                 throw nativeError(error)
             }
-            let fresh = try self.note(id(note), in: context)
+            let fresh = try noteByID(id(note), in: context)
             guard let freshAttachment = try fetch(
                 "ICAttachment",
                 predicate: NSPredicate(format: "identifier == %@ AND note == %@", attachmentID, fresh),
@@ -3339,7 +3486,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 throw (error as? NotesError) ?? nativeError(error)
             }
             let expected = summary ?? ""
-            let fresh = try self.note(id(note), in: context)
+            let fresh = try noteByID(id(note), in: context)
             let freshAttachment = try fetch(
                 "ICAttachment",
                 predicate: NSPredicate(format: "identifier == %@ AND note == %@", attachmentID, fresh),
@@ -3421,7 +3568,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             }
             return id(note)
         }, readback: { context, noteID in
-            let fresh = try note(noteID, in: context)
+            let fresh = try noteByID(noteID, in: context)
             guard let attachment = try fetch(
                 "ICAttachment",
                 predicate: NSPredicate(format: "identifier == %@ AND note == %@ AND markedForDeletion == NO", attachmentID, fresh),
@@ -3544,7 +3691,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             }
             let type = kind as String? ?? ""
             let expectedType = normalized == "pdf" ? "com.apple.paper.doc.pdf" : "com.apple.paper.doc.scan"
-            let fresh = try self.note(id(note), in: context)
+            let fresh = try noteByID(id(note), in: context)
             let placements = attachmentMarkers(try body(fresh)).filter { $0.2 == attachmentID && $0.3 == type }.count
             let exists = try fetch(
                 "ICAttachment",
@@ -3845,8 +3992,9 @@ public final class NativeNotesWriter: NotesNativeWriting {
                     hashes[attachmentID] = hash
                 }
             }
-            let nativeSystemPaper = value(try self.note(noteID, in: context), "isSystemPaper") as? Bool == true
-            let nativeBody = try body(try self.note(noteID, in: context))
+            let fresh = try noteByID(noteID, in: context)
+            let nativeSystemPaper = value(fresh, "isSystemPaper") as? Bool == true
+            let nativeBody = try body(fresh)
             let nativePlacementMatch = NativeVerificationRules.exactMarkerPlacements(
                 expectedPlacements, attachmentPlacements(nativeBody)
             )
@@ -3877,7 +4025,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             return NativeCreateResult(attachmentIDs: [], attachmentSHA256: [:], write: write)
         }
         let noteID = write.writeResult.noteID?.uuid ?? ""
-        let note = try? SQLiteNotesStore(refresh: true).note(noteID)
+        let note = try? SQLiteNotesStore(refresh: true).note("id:" + noteID)
         let ids = note?.attachments.map(\.id) ?? []
         var hashes: [String: String] = [:]
         for attachment in note?.attachments ?? [] {
@@ -3906,7 +4054,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 }
                 try editor.finish(); try save(context, notes: [note])
             } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-            let nativeBody = try body(try self.note(id(note), in: context))
+            let nativeBody = try body(noteByID(id(note), in: context))
             let nativeOK = attachmentID.map { id in attachmentMarkers(nativeBody).filter { $0.2 == id }.count == 1 } ?? nativeBody.string.contains(url.absoluteString)
             return result(id(note), native: ["url": url.absoluteString, "card": String(card), "attachmentID": attachmentID ?? ""], nativeVerified: nativeOK,
                           sqlite: { note in
@@ -3967,7 +4115,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             let nativeVerified = info["url"] as? String == url.absoluteString &&
                 info["title"] as? String == cleanTitle && info["sourceIdentifier"] as? String == sourceIdentifier &&
                 info["sourceName"] as? String == sourceName && ((info["dataBytes"] as? NSNumber)?.intValue ?? 0) > 0
-            let markerCount = attachmentMarkers(try body(try self.note(id(note), in: context)))
+            let markerCount = attachmentMarkers(try body(noteByID(id(note), in: context)))
                 .filter { $0.2 == attachmentID && $0.3 == kind }.count
             return result(id(note), native: ["url": url.absoluteString, "title": cleanTitle,
                                              "attachmentID": attachmentID, "typeUTI": kind,
@@ -4009,7 +4157,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                  type: kind as String? ?? "public.url", position: position)
                 try editor.finish(); try save(context, notes: [note])
             } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-            let nativeBody = try body(try self.note(id(note), in: context))
+            let nativeBody = try body(noteByID(id(note), in: context))
             let nativeOK = attachmentMarkers(nativeBody).filter { $0.2 == attachmentID }.count == 1
             return result(id(note), native: ["url": url.absoluteString, "attachmentID": attachmentID,
                                              "model": mapEvidence["model"] as? String ?? "",
@@ -4017,7 +4165,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                           nativeVerified: nativeOK && mapEvidence["hasLocation"] as? Bool == true,
                           sqlite: { storedNote in
                 guard storedNote.attachments.contains(where: { $0.id == attachmentID && $0.url == url.absoluteString }),
-                      (try? SQLiteNotesStore(refresh: true).attachmentHasStoredLocation(note: storedNote.summary.id.uuid,
+                      (try? SQLiteNotesStore(refresh: true).attachmentHasStoredLocation(note: storedNote.summary.id.reference,
                                                                                        attachmentID: attachmentID)) == true else { return nil }
                 return ["attachmentID": attachmentID, "url": url.absoluteString, "location": "stored"]
             }, mismatch: "The Apple Maps card or its stored location did not match after readback.")
@@ -4031,7 +4179,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         guard let attachment = try fetch("ICAttachment", predicate: NSPredicate(format: "identifier == %@ AND note == %@", attachmentID, note), in: context, limit: 1).first else { throw NotesError("attachment_not_found", "Attachment does not belong to this note.") }
         do { let editor = try NCBodyEditor(note: note); try editor.begin(["delete"]); try editor.delete(markers[0].0); try NCNotesRuntime.markForDeletion(attachment); try editor.finish(); try save(context, notes: [note]) }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let placements = attachmentMarkers(try body(try self.note(id(note), in: context))).filter { $0.2 == attachmentID }.count
+        let placements = attachmentMarkers(try body(noteByID(id(note), in: context))).filter { $0.2 == attachmentID }.count
         return result(id(note), native: ["deletedAttachment": attachmentID, "placements": "\(placements)"], nativeVerified: placements == 0,
                       sqlite: { !$0.attachments.contains(where: { $0.id == attachmentID }) ? ["deletedAttachment": attachmentID] : nil },
                       mismatch: "Attachment \(attachmentID) was still present after deletion.")
@@ -4055,10 +4203,10 @@ public final class NativeNotesWriter: NotesNativeWriting {
             try NCNotesRuntime.requireInstanceSelectors(["attachmentModel", "updateChangeCountWithReason:"], className: "ICAttachment")
             try NCNotesRuntime.requireInstanceSelectors(["table", "setMergeableDataDirty:", "writeMergeableData"], className: "ICAttachmentTableModel")
             try NCNotesRuntime.requireInstanceSelectors(["rowCount", "columnCount", "stringForColumnIndex:rowIndex:", "identifierForColumnAtIndex:", "identifierForRowAtIndex:", "mergeableStringForColumnID:rowID:", "setAttributedString:columnIndex:rowIndex:"], className: "ICTable")
-            let editor = try NCBodyEditor(note: note); try editor.prepare(["insert"]); tableID = try editor.addTable(padded.map { $0.map { $0.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\t") }.joined(separator: "\n")); try insertMarker(editor, original: editor.original, id: tableID, type: "com.apple.notes.table", position: position); try editor.finish(); try save(context, notes: [note]); let attachment = try table(tableID, note: try self.note(id(note), in: context), context: context); if try tableRows(attachment) != padded { let edit = try NCTableEditor(attachment: attachment), style = try NCNotesRuntime.paragraphStyle(3, indent: 0, quote: 0, checked: -1, basedOn: nil); for r in padded.indices { for c in padded[r].indices { try edit.setCell(column: c, row: r, text: padded[r][c], style: style) } }; try edit.save(); try save(context, notes: [note]) }
+            let editor = try NCBodyEditor(note: note); try editor.prepare(["insert"]); tableID = try editor.addTable(padded.map { $0.map { $0.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\t") }.joined(separator: "\n")); try insertMarker(editor, original: editor.original, id: tableID, type: "com.apple.notes.table", position: position); try editor.finish(); try save(context, notes: [note]); let attachment = try table(tableID, note: noteByID(id(note), in: context), context: context); if try tableRows(attachment) != padded { let edit = try NCTableEditor(attachment: attachment), style = try NCNotesRuntime.paragraphStyle(3, indent: 0, quote: 0, checked: -1, basedOn: nil); for r in padded.indices { for c in padded[r].indices { try edit.setCell(column: c, row: r, text: padded[r][c], style: style) } }; try edit.save(); try save(context, notes: [note]) }
         }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let nativeRows = try tableRows(try table(tableID, note: try self.note(id(note), in: context), context: context))
+        let nativeRows = try tableRows(table(tableID, note: noteByID(id(note), in: context), context: context))
         return result(id(note), native: ["tableID": tableID, "rows": "\(nativeRows.count)", "columns": "\(nativeRows.first?.count ?? 0)"], nativeVerified: NativeVerificationRules.exactTable(nativeRows, expected: padded), sqlite: { NativeVerificationRules.exactTable($0.document?.tables?[tableID], expected: padded) ? ["tableID": tableID, "rows": "\(padded.count)", "columns": "\(width)"] : nil }, mismatch: "Table \(tableID) cells did not match the requested rows.")
         }
     }
@@ -4070,7 +4218,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         expectedRows[row][column] = text
         do { let editor = try NCTableEditor(attachment: attachment); let style = try NCNotesRuntime.paragraphStyle(3, indent: 0, quote: 0, checked: -1, basedOn: nil); try editor.setCell(column: column, row: row, text: text, style: style); try editor.save(); try save(context, notes: [note]) }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let nativeRows = try tableRows(try table(attachmentID, note: try self.note(id(note), in: context), context: context))
+        let nativeRows = try tableRows(table(attachmentID, note: noteByID(id(note), in: context), context: context))
         return result(id(note), native: ["tableID": attachmentID, "cell": "\(row),\(column)", "text": text],
                       nativeVerified: NativeVerificationRules.exactTable(nativeRows, expected: expectedRows),
                       sqlite: { NativeVerificationRules.exactTable($0.document?.tables?[attachmentID], expected: expectedRows) ? ["cell": "\(row),\(column)", "text": text] : nil },
@@ -4110,7 +4258,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
         }
         do { try editor.setAttributedCell(column: column, row: row, text: updated); try editor.save(); try save(context, notes: [note]) }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let freshEditor = try NCTableEditor(attachment: try table(attachmentID, note: try self.note(id(note), in: context), context: context))
+        let freshEditor = try NCTableEditor(attachment: table(attachmentID, note: noteByID(id(note), in: context), context: context))
         let readback = try freshEditor.attributedText(column: column, row: row)
         var nativeRows: [[NSAttributedString.Key: Any]] = []
         readback.enumerateAttributes(in: target) { attrs, _, _ in nativeRows.append(attrs) }
@@ -4142,7 +4290,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             try editor.save(); try save(context, notes: [note])
         }
         catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let rows = try tableRows(try table(attachmentID, note: try self.note(id(note), in: context), context: context))
+        let rows = try tableRows(table(attachmentID, note: noteByID(id(note), in: context), context: context))
         return result(id(note), native: ["rows": "\(rows.count)", "columns": "\(rows.first?.count ?? 0)"],
                       nativeVerified: NativeVerificationRules.exactTable(rows, expected: expectedRows),
                       sqlite: { NativeVerificationRules.exactTable($0.document?.tables?[attachmentID], expected: expectedRows) ? ["rows": "\(expectedRows.count)", "columns": "\(expectedRows.first?.count ?? 0)"] : nil },
@@ -4164,7 +4312,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             try editor.replace(marker.0, with: NSAttributedString(string: text))
             try NCNotesRuntime.markForDeletion(attachment); try editor.finish(); try save(context, notes: [note])
         } catch { context.rollback(); throw (error as? NotesError) ?? nativeError(error) }
-        let fresh = try self.note(id(note), in: context), nativeBody = try body(fresh)
+        let fresh = try noteByID(id(note), in: context), nativeBody = try body(fresh)
         let nativeOK = attachmentMarkers(nativeBody).allSatisfy { $0.2 != attachmentID } &&
             NativeVerificationRules.exactReplacement(before: before, after: nativeBody.string, range: marker.0, text: text)
         return result(id(note), native: ["tableID": attachmentID, "text": text, "separator": separator,
@@ -4211,7 +4359,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             operation?.noteID = noteID
             return noteID
         }, readback: { context, noteID in
-            let deleted = try note(noteID, in: context)
+            let deleted = try noteByID(noteID, in: context)
             try require(["markedForDeletion", "folder"], of: deleted)
             let markedForDeletion = value(deleted, "markedForDeletion") as? Bool == true
             let folder = value(deleted, "folder") as? NSManagedObject
@@ -4224,7 +4372,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                    "folderType": folderType.map(String.init) ?? ""],
                           nativeVerified: nativeDeleted,
                           sqlite: { note in
-                              guard let state = try? SQLiteNotesStore(refresh: true).noteDeletionState(noteID) else { return nil }
+                              guard let state = try? SQLiteNotesStore(refresh: true).noteDeletionState("id:" + noteID) else { return nil }
                               return NativeDeleteVerification.isDeleted(markedForDeletion: state.markedForDeletion,
                                                                         folderType: state.folderType)
                                   ? ["deleted": "true", "markedForDeletion": "false", "folderType": "1",
@@ -4294,7 +4442,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             operation?.noteID = id(note)
         }
         try appleMove(note, to: target); operation?.committed = true; operation?.noteID = id(note)
-        context.refreshAllObjects(); let restored = try self.note(id(note), in: context)
+        context.refreshAllObjects(); let restored = try noteByID(id(note), in: context)
         guard let restoredFolder = value(restored, "folder") as? NSManagedObject else {
             return result(id(note), native: ["restored": "false"], nativeVerified: false,
                           sqlite: { !$0.summary.isDeleted ? ["restored": "true"] : nil }, message: "Notes.app did not expose a destination folder after the move.")
@@ -4303,21 +4451,56 @@ public final class NativeNotesWriter: NotesNativeWriting {
         }
     }
     public func moveFolder(_ ref: String, parent: String?, allowShared: Bool) throws -> NativeWriteResult {
+        try moveFolder(ref, parent: parent, expectedAccountID: nil, allowShared: allowShared)
+    }
+
+    package func moveFolder(_ ref: String, parent: String?, expectedAccountID: String?, allowShared: Bool) throws -> NativeWriteResult {
         try performWrite(features: [.core]) { context in
-        let moved = try folder(ref, in: context), target = try parent.map { try folder($0, in: context) }
-        try guardWritableFolder(moved, allowShared: allowShared); if let target { try guardWritableFolder(target, allowShared: allowShared) }
-        if let target { var current: NSManagedObject? = target; while let item = current { if item == moved { throw NotesError("invalid_folder_move", "A folder cannot move inside itself.") }; current = value(item, "parent") as? NSManagedObject } }
-        guard (value(moved, "account") as? NSManagedObject) == target.flatMap({ value($0, "account") as? NSManagedObject }) || target == nil else { throw NotesError("invalid_folder_move", "Folders move only within one account.") }
-        do { try NCNotesRuntime.moveFolder(moved, parent: target); try NCNotesRuntime.save(context); operation?.committed = true; operation?.folderID = id(moved) } catch { context.rollback(); throw nativeError(error) }
-        context.refreshAllObjects()
-        let movedID = id(moved), parentID = target.map(id)
-        let nativeParentID = (value(moved, "parent") as? NSManagedObject).map(id)
-        return globalResult(native: ["folderID": movedID, "parentID": parentID ?? ""], nativeVerified: nativeParentID == parentID,
-                            folderID: movedID, sqlite: {
-            guard let folder = try SQLiteNotesStore(refresh: true).folders(account: nil).first(where: { $0.id.caseInsensitiveCompare(movedID) == .orderedSame }),
-                  folder.parentID?.lowercased() == parentID?.lowercased() else { return nil }
-            return ["folderID": folder.id, "parentID": folder.parentID ?? ""]
-        })
+            func selectedFolder(_ reference: String) throws -> NSManagedObject {
+                let item = try folder(reference, in: context)
+                guard let expectedAccountID else { return item }
+                // The general lookup also accepts titles. A title cannot stand in for a missing ID after review.
+                func matches(_ object: NSManagedObject, _ expected: String) -> Bool {
+                    id(object) == expected || object.objectID.uriRepresentation().absoluteString == expected
+                }
+                guard matches(item, reference), let account = value(item, "account") as? NSManagedObject,
+                      matches(account, expectedAccountID) else {
+                    throw NotesError("stale_folder", "The folder or its account changed after the move was planned.")
+                }
+                return item
+            }
+            let moved = try selectedFolder(ref), target = try parent.map(selectedFolder)
+            let account = value(moved, "account") as? NSManagedObject
+            try guardWritableFolder(moved, allowShared: allowShared)
+            if let target {
+                try guardWritableFolder(target, allowShared: allowShared)
+                var current: NSManagedObject? = target
+                while let item = current {
+                    if item == moved { throw NotesError("invalid_folder_move", "A folder cannot move inside itself.") }
+                    current = value(item, "parent") as? NSManagedObject
+                }
+                guard account == (value(target, "account") as? NSManagedObject) else {
+                    throw NotesError("invalid_folder_move", "Folders move only within one account.")
+                }
+            }
+            let movedID = id(moved), parentID = target.map(id), accountID = account.map(id)
+            do {
+                try NCNotesRuntime.moveFolder(moved, parent: target)
+                try NCNotesRuntime.save(context)
+                operation?.committed = true
+                operation?.folderID = movedID
+            } catch { context.rollback(); throw nativeError(error) }
+            context.refreshAllObjects()
+            let nativeParentID = (value(moved, "parent") as? NSManagedObject).map(id)
+            let nativeAccountID = (value(moved, "account") as? NSManagedObject).map(id)
+            let verified = id(moved) == movedID && nativeParentID == parentID && nativeAccountID == accountID
+            return globalResult(native: ["folderID": movedID, "parentID": parentID ?? ""], nativeVerified: verified,
+                                folderID: movedID, sqlite: {
+                guard let folder = try SQLiteNotesStore(refresh: true).folders(account: nil).first(where: { $0.id.caseInsensitiveCompare(movedID) == .orderedSame }),
+                      accountID == nil || folder.accountID == accountID,
+                      folder.parentID?.lowercased() == parentID?.lowercased() else { return nil }
+                return ["folderID": folder.id, "parentID": folder.parentID ?? ""]
+            })
         }
     }
 
@@ -4814,14 +4997,24 @@ public final class NativeNotesWriter: NotesNativeWriting {
     }
 
     public func writeMarkdown(_ ref: String, markdown: String, dryRun: Bool, backup: Bool, allowShared: Bool) throws -> NativeWriteResult {
+        try writeMarkdown(ref, markdown: markdown, dryRun: dryRun, backup: backup, allowShared: allowShared, expected: nil)
+    }
+
+    public func writeMarkdown(_ ref: String, markdown: String, dryRun: Bool, backup: Bool, allowShared: Bool,
+                              expected: NativeWriteExpectation?) throws -> NativeWriteResult {
         try writeMarkdown(ref, input: NativeMarkdownInput(source: markdown),
-                          dryRun: dryRun, backup: backup, allowShared: allowShared)
+                          dryRun: dryRun, backup: backup, allowShared: allowShared, expected: expected)
     }
 
     public func writeMarkdown(_ ref: String, input: NativeMarkdownInput, dryRun: Bool,
                               backup: Bool, allowShared: Bool) throws -> NativeWriteResult {
+        try writeMarkdown(ref, input: input, dryRun: dryRun, backup: backup, allowShared: allowShared, expected: nil)
+    }
+
+    public func writeMarkdown(_ ref: String, input: NativeMarkdownInput, dryRun: Bool,
+                              backup: Bool, allowShared: Bool, expected: NativeWriteExpectation?) throws -> NativeWriteResult {
         let prepared = try MarkdownNativeWriter(owner: self).prepare(input)
-        return try performWrite(features: Self.contractFeatures(for: prepared)) { context in
+        return try performWrite(features: Self.contractFeatures(for: prepared), expected: expected) { context in
             try MarkdownNativeWriter(owner: self).write(ref: ref, prepared: prepared,
                                                         dryRun: dryRun, backup: backup,
                                                         allowShared: allowShared,
@@ -4830,49 +5023,74 @@ public final class NativeNotesWriter: NotesNativeWriting {
     }
 
     public func appendMarkdown(_ ref: String, markdown: String, allowShared: Bool) throws -> NativeWriteResult {
-        try appendMarkdown(ref, input: NativeMarkdownInput(source: markdown), allowShared: allowShared)
+        try appendMarkdown(ref, markdown: markdown, allowShared: allowShared, expected: nil)
+    }
+
+    public func appendMarkdown(_ ref: String, markdown: String, allowShared: Bool,
+                               expected: NativeWriteExpectation?) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: NativeMarkdownInput(source: markdown), mode: .append, allowShared: allowShared, expected: expected)
     }
 
     public func appendMarkdown(_ ref: String, input: NativeMarkdownInput,
-                               allowShared: Bool) throws -> NativeWriteResult {
-        try patchMarkdown(ref, input: input, mode: .append, allowShared: allowShared)
+                               allowShared: Bool, expected: NativeWriteExpectation? = nil) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: input, mode: .append, allowShared: allowShared, expected: expected)
     }
 
     public func prependMarkdown(_ ref: String, markdown: String, allowShared: Bool) throws -> NativeWriteResult {
-        try prependMarkdown(ref, input: NativeMarkdownInput(source: markdown), allowShared: allowShared)
+        try prependMarkdown(ref, markdown: markdown, allowShared: allowShared, expected: nil)
+    }
+
+    public func prependMarkdown(_ ref: String, markdown: String, allowShared: Bool,
+                                expected: NativeWriteExpectation?) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: NativeMarkdownInput(source: markdown), mode: .prepend, allowShared: allowShared, expected: expected)
     }
 
     public func prependMarkdown(_ ref: String, input: NativeMarkdownInput,
-                                allowShared: Bool) throws -> NativeWriteResult {
-        try patchMarkdown(ref, input: input, mode: .prepend, allowShared: allowShared)
+                                allowShared: Bool, expected: NativeWriteExpectation? = nil) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: input, mode: .prepend, allowShared: allowShared, expected: expected)
     }
 
     public func insertMarkdown(_ ref: String, underHeading heading: String, markdown: String, allowShared: Bool) throws -> NativeWriteResult {
-        try insertMarkdown(ref, underHeading: heading, input: NativeMarkdownInput(source: markdown),
-                           allowShared: allowShared)
+        try insertMarkdown(ref, underHeading: heading, markdown: markdown, allowShared: allowShared, expected: nil)
+    }
+
+    public func insertMarkdown(_ ref: String, underHeading heading: String, markdown: String, allowShared: Bool,
+                               expected: NativeWriteExpectation?) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: NativeMarkdownInput(source: markdown), mode: .insert(heading),
+                          allowShared: allowShared, expected: expected)
     }
 
     public func insertMarkdown(_ ref: String, underHeading heading: String, input: NativeMarkdownInput,
-                               allowShared: Bool) throws -> NativeWriteResult {
-        try patchMarkdown(ref, input: input, mode: .insert(heading), allowShared: allowShared)
+                               allowShared: Bool, expected: NativeWriteExpectation? = nil) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: input, mode: .insert(heading), allowShared: allowShared, expected: expected)
     }
 
     public func replaceSection(_ ref: String, heading: String, markdown: String, allowShared: Bool) throws -> NativeWriteResult {
-        try replaceSection(ref, heading: heading, input: NativeMarkdownInput(source: markdown),
-                           allowShared: allowShared)
+        try replaceSection(ref, heading: heading, markdown: markdown, allowShared: allowShared, expected: nil)
+    }
+
+    public func replaceSection(_ ref: String, heading: String, markdown: String, allowShared: Bool,
+                               expected: NativeWriteExpectation?) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: NativeMarkdownInput(source: markdown), mode: .section(heading),
+                          allowShared: allowShared, expected: expected)
     }
 
     public func replaceSection(_ ref: String, heading: String, input: NativeMarkdownInput,
-                               allowShared: Bool) throws -> NativeWriteResult {
-        try patchMarkdown(ref, input: input, mode: .section(heading), allowShared: allowShared)
+                               allowShared: Bool, expected: NativeWriteExpectation? = nil) throws -> NativeWriteResult {
+        try patchMarkdown(ref, input: input, mode: .section(heading), allowShared: allowShared, expected: expected)
     }
 
     public func replaceText(_ ref: String, find: String, replacement: String, allowShared: Bool) throws -> NativeWriteResult {
+        try replaceText(ref, find: find, replacement: replacement, allowShared: allowShared, expected: nil)
+    }
+
+    public func replaceText(_ ref: String, find: String, replacement: String, allowShared: Bool,
+                            expected: NativeWriteExpectation?) throws -> NativeWriteResult {
         guard !find.isEmpty else { throw NotesError("invalid_find", "Find text cannot be empty.") }
-        return try performWrite(features: [.core]) { context in
+        return try performWrite(features: [.core], expected: expected) { context in
             var before: Note?
             let (note, readback) = try mutateBody(ref, context: context, allowShared: allowShared) { nativeNote, editor, original in
-                before = try SQLiteNotesStore(refresh: true).note(self.id(nativeNote))
+                before = try SQLiteNotesStore(refresh: true).note("id:" + self.id(nativeNote))
                 let source = original.string as NSString
                 var ranges: [NSRange] = [], start = 0
                 while start <= source.length {
@@ -4901,9 +5119,9 @@ public final class NativeNotesWriter: NotesNativeWriting {
     fileprivate enum MarkdownPatchMode { case append, prepend, insert(String), section(String) }
 
     private func patchMarkdown(_ ref: String, input: NativeMarkdownInput, mode: MarkdownPatchMode,
-                               allowShared: Bool) throws -> NativeWriteResult {
+                               allowShared: Bool, expected: NativeWriteExpectation? = nil) throws -> NativeWriteResult {
         let prepared = try MarkdownNativeWriter(owner: self).prepare(input)
-        return try performWrite(features: Self.contractFeatures(for: prepared)) { context in
+        return try performWrite(features: Self.contractFeatures(for: prepared), expected: expected) { context in
             try MarkdownNativeWriter(owner: self).patch(ref: ref, prepared: prepared, mode: mode,
                                                         allowShared: allowShared, context: context)
         }
@@ -5215,12 +5433,12 @@ public final class NativeNotesWriter: NotesNativeWriting {
             try refreshIfStale(note)
             try requireRestoreState(id(note), expectedRevision: expectedRevision, expectedModified: expectedModified)
             let currentNestedMarkerIDs = Set(
-                (try? SQLiteNotesStore(refresh: true).note(id(note)).document.map(Self.nestedMarkerReferences)) ?? []
+                (try? SQLiteNotesStore(refresh: true).note("id:" + id(note)).document.map(Self.nestedMarkerReferences)) ?? []
             )
             let references = try Self.attachmentReferences(snapshot)
             var existing: [SnapshotRestoreExistingAttachment] = []
             var attachmentObjects: [String: NSManagedObject] = [:]
-            let currentReadback = try? SQLiteNotesStore(refresh: true).note(id(note))
+            let currentReadback = try? SQLiteNotesStore(refresh: true).note("id:" + id(note))
             func readbackAttachment(_ identifier: String, in attachments: [Attachment]) -> Attachment? {
                 for attachment in attachments {
                     if attachment.id == identifier { return attachment }
@@ -5320,7 +5538,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             for planned in plan.attachments {
                 guard case .recreateInline(let request) = planned.action,
                       case .noteLink(let targetID, let paragraphID?, _, _) = request else { continue }
-                let target = try self.note(targetID, in: context)
+                let target = try noteByID(targetID, in: context)
                 guard id(target) == id(note) else { continue }
                 _ = try paragraphLinkTarget(paragraphID, in: snapshot.document!)
                 selfParagraphLinkIDs.insert(planned.id)
@@ -5984,7 +6202,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                             newID = try NCNotesRuntime.makeTag(name, in: note, parent: parent)
                             nativeKind = "com.apple.notes.inlinetextattachment.hashtag"
                         case .noteLink(let targetID, let paragraphID, let paragraphName, let text):
-                            let target = try self.note(targetID, in: context)
+                            let target = try noteByID(targetID, in: context)
                             if let paragraphID {
                                 let paragraph = selfParagraphLinkIDs.contains(planned.id)
                                     ? try paragraphLinkTarget(paragraphID, in: snapshot.document!)
@@ -6388,7 +6606,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
             }
             let restoredNoteID = id(note)
             context.reset()
-            let fresh = try self.note(restoredNoteID, in: context)
+            let fresh = try noteByID(restoredNoteID, in: context)
             let nativeBody = try body(fresh)
             let nativeMarkers = attachmentMarkers(nativeBody).map { ($0.2, $0.3) }
             let document = restoredSnapshot.document!
@@ -6531,7 +6749,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                     return false
                 }
                 for page in restore.pages {
-                    let state = try scanPageState(restoredNoteID, attachmentID: id, pageID: page.id, in: context)
+                    let state = try scanPageState("id:" + restoredNoteID, attachmentID: id, pageID: page.id, in: context)
                     guard let object = try fetch(
                         "ICAttachment",
                         predicate: NSPredicate(format: "identifier == %@ AND parentAttachment == %@", page.id, gallery),
@@ -6586,7 +6804,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                 guard expectedPageIDs.count == scan.pages.count,
                       try NCNotesRuntime.galleryPageIdentifiers(in: gallery) == expectedPageIDs else { return false }
                 for (page, newPageID) in zip(scan.pages, expectedPageIDs) {
-                    let state = try scanPageState(restoredNoteID, attachmentID: newParentID, pageID: newPageID, in: context)
+                    let state = try scanPageState("id:" + restoredNoteID, attachmentID: newParentID, pageID: newPageID, in: context)
                     let expectedCrop: ScanCrop?
                     if let crop = page.crop, let frozen = prepared[page.id],
                        let size = Self.scanImagePixelSize(frozen.url) {
@@ -6713,7 +6931,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                       (expected.mapLongitude == nil || abs((actual.mapLongitude ?? .infinity) - expected.mapLongitude!) < 0.000000001) &&
                                       (expected.mapAddress == nil || actual.mapAddress == expected.mapAddress)
                               }) && ((try? SQLiteNotesStore(refresh: true).attachmentHasStoredLocation(
-                                  note: restored.summary.id.uuid,
+                                  note: restored.summary.id.reference,
                                   attachmentID: newID
                               )) == true)
                           }),
@@ -6734,7 +6952,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                               guard let actual = restored.attachments.first(where: { $0.id == newID }),
                                     actual.hasEmbeddedMarkup == expected.embedded,
                                     let payload = try? SQLiteNotesStore(refresh: true)
-                                        .scanMarkupPayloads(restored.summary.id.uuid)[newID] else { return false }
+                                        .scanMarkupPayloads(restored.summary.id.reference)[newID] else { return false }
                               return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined() == expected.sha256
                           }),
                           restoredExistingMarkup.allSatisfy({ id, expected in
@@ -6742,7 +6960,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                     actual.markupDataBytes == expected.byteCount,
                                     actual.hasEmbeddedMarkup == expected.embedded else { return false }
                               let payload = try? SQLiteNotesStore(refresh: true)
-                                  .scanMarkupPayloads(restored.summary.id.uuid)[id]
+                                  .scanMarkupPayloads(restored.summary.id.reference)[id]
                               if let hash = expected.sha256, let payload {
                                   return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined() == hash
                               }
@@ -6799,7 +7017,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                   }
                                   guard NativeVerificationRules.sameScanCrop(expectedCrop, actualCrop) else { return false }
                                   let payload = try? SQLiteNotesStore(refresh: true)
-                                      .scanMarkupPayloads(restored.summary.id.uuid)[page.id]
+                                      .scanMarkupPayloads(restored.summary.id.reference)[page.id]
                                   if let hash = page.markupSHA256, let byteCount = page.markupByteCount,
                                      let payload {
                                       return payload.count == byteCount &&
@@ -6838,7 +7056,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
                                   guard NativeVerificationRules.sameScanCrop(expectedCrop, actualCrop) else { return false }
                                   if let expectedHash = page.markupSHA256,
                                      let payload = try? SQLiteNotesStore(refresh: true)
-                                        .scanMarkupPayloads(restored.summary.id.uuid)[actual.id] {
+                                        .scanMarkupPayloads(restored.summary.id.reference)[actual.id] {
                                       return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined() == expectedHash
                                   }
                                   return page.markupSHA256 == nil
@@ -7228,7 +7446,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
     private func requireRestoreState(_ noteID: String, expectedRevision: String?, expectedModified: Date?) throws {
         guard expectedRevision != nil || expectedModified != nil else { return }
         let current: Note
-        do { current = try SQLiteNotesStore(refresh: true).note(noteID) }
+        do { current = try SQLiteNotesStore(refresh: true).note("id:" + noteID) }
         catch {
             throw NotesError("native_read_failed", "Could not recheck the note before snapshot restore: \(error.localizedDescription)")
         }
@@ -7743,7 +7961,7 @@ public final class NativeNotesWriter: NotesNativeWriting {
 
             let noteID = id(target)
             context.reset()
-            let freshNote = try note(noteID, in: context)
+            let freshNote = try noteByID(noteID, in: context)
             let freshAttachment = try recordingSummaryAttachment(
                 canonicalAttachmentID,
                 note: freshNote,
@@ -8060,7 +8278,7 @@ final class MarkdownNativeWriter {
                     row.map { $0.plainText.components(separatedBy: separators).joined(separator: " ") }
                         .joined(separator: "\t")
                 }.joined(separator: "\n")
-                let id = try editor.addTable(rows)
+                let id = try owner.addAttachment(to: note) { try editor.addTable(rows) }
                 guard let attachment = try owner.fetch(
                     "ICAttachment",
                     predicate: NSPredicate(format: "identifier == %@ AND note == %@ AND typeUTI == %@",
@@ -8097,7 +8315,7 @@ final class MarkdownNativeWriter {
                 ]))
             } else if paragraph.kind == .divider {
                 var kind: NSString?
-                let id = try NCNotesRuntime.makeDivider(in: note, type: &kind)
+                let id = try owner.addAttachment(to: note) { try NCNotesRuntime.makeDivider(in: note, type: &kind) }
                 let marker = try NCNotesRuntime.attachmentMarker(id: id, type: kind as String? ?? "public.data")
                 built.append(NSAttributedString(string: "\u{fffc}", attributes: [
                     .init("TTStyle"): style, .init("NSAttachment"): marker,
@@ -8115,7 +8333,9 @@ final class MarkdownNativeWriter {
         }
         for frozen in prepared.trailingAttachments {
             var kind: NSString?
-            let id = try NCNotesRuntime.addFile(frozen.url, to: note, title: frozen.sourceName, type: &kind)
+            let id = try owner.addAttachment(to: note) {
+                try NCNotesRuntime.addFile(frozen.url, to: note, title: frozen.sourceName, type: &kind)
+            }
             let style = try NCNotesRuntime.paragraphStyle(NativeParagraphStyle.body.number, indent: 0,
                                                           quote: 0, checked: -1, basedOn: nil)
             let marker = try NCNotesRuntime.attachmentMarker(id: id, type: kind as String? ?? "public.data")
@@ -8139,9 +8359,7 @@ final class MarkdownNativeWriter {
     fileprivate func patch(ref: String, prepared: PreparedInput, mode: NativeNotesWriter.MarkdownPatchMode,
                            allowShared: Bool, context: NSManagedObjectContext) throws -> NativeWriteResult {
         let note = try owner.note(ref, in: context)
-        try owner.guardWritable(note, allowShared: allowShared)
-        try owner.refreshIfStale(note)
-        let before = try SQLiteNotesStore(refresh: true).note(owner.id(note))
+        let before = try owner.prepareEdit(note, allowShared: allowShared) ?? SQLiteNotesStore(refresh: true).note("id:" + owner.id(note))
         if let expected = prepared.importDestination {
             guard let folder = owner.value(note, "folder") as? NSManagedObject,
                   owner.id(folder) == expected.folderID,
@@ -8251,11 +8469,12 @@ final class MarkdownNativeWriter {
         let expectedBody = NSMutableAttributedString(attributedString: original)
         expectedBody.replaceCharacters(in: deletion, with: insertion)
         let expectedPlacements = owner.attachmentPlacements(expectedBody)
+        try owner.checkReviewedNote(note, ifChanged: true)
         try editor.begin(["replace"])
         try editor.replace(deletion, with: insertion)
         try editor.finish()
         try owner.save(context, notes: [note])
-        let noteID = owner.id(note), nativeBody = try owner.body(try owner.note(noteID, in: context))
+        let noteID = owner.id(note), nativeBody = try owner.body(owner.noteByID(noteID, in: context))
         let filesMatch = renderedInput.fileAttachmentSHA256.allSatisfy { id, hash in
             owner.storedAttachmentHash(noteID: noteID, attachmentID: id, expected: hash) == hash
         }
@@ -8279,10 +8498,9 @@ final class MarkdownNativeWriter {
                context: NSManagedObjectContext) throws -> NativeWriteResult {
         let note = try owner.note(ref, in: context)
         let preservedIDs = prepared.document.paragraphs.flatMap(\.runs).compactMap(\.attachmentID)
-        try owner.guardWritable(note, allowShared: allowShared); try owner.refreshIfStale(note)
-        let before = try SQLiteNotesStore(refresh: true).note(owner.id(note))
+        let before = try owner.prepareEdit(note, allowShared: allowShared) ?? SQLiteNotesStore(refresh: true).note("id:" + owner.id(note))
         let expectedFeatures = NativeOnlyFeatures.detect(in: before)
-        if backup { try makeBackup(ref: owner.id(note)) }
+        if backup { try makeBackup(noteID: owner.id(note)) }
         if dryRun {
             return owner.result(owner.id(note), native: [
                 "dryRun": "true", "paragraphs": "\(prepared.document.paragraphs.count)",
@@ -8319,12 +8537,13 @@ final class MarkdownNativeWriter {
             try preserveNativeAttributes(from: editor.original, in: built, mappings: mappings)
             expectedText = built.string
             expectedPlacements = owner.attachmentPlacements(built)
+            try owner.checkReviewedNote(note, ifChanged: true)
             try editor.begin(["replace"])
             try editor.replace(NSRange(location: 0, length: editor.original.length), with: built)
             try editor.finish()
             try owner.save(context, notes: [note])
         } catch { context.rollback(); throw (error as? NotesError) ?? owner.nativeError(error) }
-        let nativeBody = try owner.body(try owner.note(owner.id(note), in: context))
+        let nativeBody = try owner.body(owner.noteByID(owner.id(note), in: context))
         let nativePlacements = owner.attachmentPlacements(nativeBody)
         let hashesMatch = fileAttachmentIDs.allSatisfy { id in
             guard let expected = expectedHashes[id] else { return false }
@@ -8438,12 +8657,12 @@ final class MarkdownNativeWriter {
         }
     }
 
-    fileprivate func makeBackup(ref: String) throws {
-        let store = try SQLiteNotesStore(refresh: true), note = try store.note(ref)
+    fileprivate func makeBackup(noteID: String) throws {
+        let store = try SQLiteNotesStore(refresh: true), note = try store.note("id:" + noteID)
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/NotesCLI/backups", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let base = root.appendingPathComponent("\(ref)-\(stamp)")
+        let base = root.appendingPathComponent("\(noteID)-\(stamp)")
         let markdown = note.document.map {
             NoteRenderer.markdown($0, attachments: note.attachments,
                                   preserveNativeAttachments: true)
@@ -8502,7 +8721,7 @@ final class MarkdownNativeWriter {
                     ? String(link.dropFirst(5))
                     : String(link.split(separator: "=").last ?? "")
                 let target = try owner.note(targetRef.removingPercentEncoding ?? targetRef, in: context)
-                let id = try NCNotesRuntime.makeNoteLink(to: target, from: note, text: label)
+                let id = try owner.addAttachment(to: note) { try NCNotesRuntime.makeNoteLink(to: target, from: note, text: label) }
                 let marker = try NCNotesRuntime.attachmentMarker(
                     id: id, type: "com.apple.notes.inlinetextattachment.link"
                 )
@@ -8517,7 +8736,7 @@ final class MarkdownNativeWriter {
 
             if let tag = run.nativeTag {
                 let name = try owner.normalizedTag(tag)
-                let id = try NCNotesRuntime.makeTag(name, in: note)
+                let id = try owner.addAttachment(to: note) { try NCNotesRuntime.makeTag(name, in: note) }
                 attributes[.init("NSAttachment")] = try NCNotesRuntime.attachmentMarker(
                     id: id, type: "com.apple.notes.inlinetextattachment.hashtag"
                 )
@@ -8526,7 +8745,7 @@ final class MarkdownNativeWriter {
             } else if let value = run.richLinkURL, let url = URL(string: value),
                       ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 var kind: NSString?
-                let id = try NCNotesRuntime.addURL(url, to: note, type: &kind)
+                let id = try owner.addAttachment(to: note) { try NCNotesRuntime.addURL(url, to: note, type: &kind) }
                 attributes[.init("NSAttachment")] = try NCNotesRuntime.attachmentMarker(
                     id: id, type: kind as String? ?? "public.url"
                 )
@@ -8546,8 +8765,9 @@ final class MarkdownNativeWriter {
                 resourceIndex += 1
                 if let frozen {
                     var kind: NSString?
-                    let id = try NCNotesRuntime.addFile(frozen.url, to: note,
-                                                        title: frozen.sourceName, type: &kind)
+                    let id = try owner.addAttachment(to: note) {
+                        try NCNotesRuntime.addFile(frozen.url, to: note, title: frozen.sourceName, type: &kind)
+                    }
                     try TestFault.check("after_attachment")
                     attributes[.init("NSAttachment")] = try NCNotesRuntime.attachmentMarker(
                         id: id, type: kind as String? ?? "public.data"

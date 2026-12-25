@@ -42,7 +42,7 @@ final class CameraAndScanEditingToolTests: XCTestCase {
         let tools = try XCTUnwrap((try request(remote, "tools/list")["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let names = Set(tools.compactMap { $0["name"] as? String })
         let denied = [
-            "camera_devices", "camera_photo", "camera_scan", "doctor",
+            "camera_devices", "camera_photo", "camera_scan", "doctor", "attach_pasteboard",
             "attachment_markup_export", "attachment_markup_render", "attachment_markup_set",
         ]
         XCTAssertTrue(Set(denied).isDisjoint(with: names))
@@ -71,7 +71,7 @@ final class CameraAndScanEditingToolTests: XCTestCase {
 
         _ = try call(server, "camera_photo", ["ref": "title:Welcome", "device": "camera-id", "delay": 2.5, "count": 1])
 
-        XCTAssertEqual(dispatched["ref"] as? String, "welcome")
+        XCTAssertEqual(dispatched["ref"] as? String, "id:welcome")
         XCTAssertEqual(dispatched["device"] as? String, "camera-id")
         XCTAssertEqual((dispatched["delay"] as? NSNumber)?.doubleValue, 2.5)
         XCTAssertEqual((dispatched["count"] as? NSNumber)?.intValue, 1)

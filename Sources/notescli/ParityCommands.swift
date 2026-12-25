@@ -114,12 +114,12 @@ struct ScanReorderCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "scanReorder", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "scanReorder", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "scanReorder", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
-                                            destructive: true, plan: plan, capturePrivatePayloads: !backend.isFake) {
+                                            destructive: true, plan: plan) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "scan page order") }
             let value = try NativeNotesWriter().reorderScanPages(
-                note.summary.id.uuid, attachmentID: attachmentID, pageIDs: pageIDs,
+                note.summary.id.reference, attachmentID: attachmentID, pageIDs: pageIDs,
                 expectedPageIDs: previous, allowShared: write.allowShared
             )
             captured = value
@@ -161,12 +161,12 @@ struct ScanReplaceCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "scanReplace", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeScanPageReplacementResult?
-        let result = try SafetyExecutor.run(options: write, operation: "scanReplace", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "scanReplace", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
-                                            destructive: true, plan: plan, capturePrivatePayloads: !backend.isFake) {
+                                            destructive: true, plan: plan) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "replacement scan pages") }
             let value = try NativeNotesWriter().replaceScanPage(
-                note.summary.id.uuid, attachmentID: attachmentID, pageID: pageID, page: replacement,
+                note.summary.id.reference, attachmentID: attachmentID, pageID: pageID, page: replacement,
                 expectedPageIDs: previous, allowShared: write.allowShared
             )
             captured = value
@@ -196,12 +196,12 @@ struct ScanCorrectCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "scanCorrect", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeScanPageReplacementResult?
-        let result = try SafetyExecutor.run(options: write, operation: "scanCorrect", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "scanCorrect", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
-                                            destructive: true, plan: plan, capturePrivatePayloads: !backend.isFake) {
+                                            destructive: true, plan: plan) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "corrected scan pages") }
             let value = try NativeNotesWriter().correctScanPage(
-                note.summary.id.uuid, attachmentID: attachmentID, pageID: pageID,
+                note.summary.id.reference, attachmentID: attachmentID, pageID: pageID,
                 expectedPageIDs: previous, allowShared: write.allowShared
             )
             captured = value
@@ -275,7 +275,7 @@ struct QuickNoteCreateCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "createQuickNote", target: title, arguments: arguments,
                               resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: markdown), engine: "native")
         var captured: NativeCreateResult?
-        let result = try SafetyExecutor.run(options: write, operation: "createQuickNote", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "createQuickNote", arguments: arguments,
                                             allowedPaths: targetPath.map { [$0] } ?? [], plan: plan) {
             if backend.isFake { return try backend.writer().createNote(title: title, markdown: markdown, folder: folder) }
             let value = try NativeNotesWriter().createQuickNote(title: title, markdown: markdown, folder: folder,
@@ -306,10 +306,10 @@ struct QuickNoteSetCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "setQuickNote", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "setQuickNote", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "setQuickNote", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "Quick Note state") }
-            let value = try NativeNotesWriter().setQuickNote(note.summary.id.uuid, enabled: enabled,
+            let value = try NativeNotesWriter().setQuickNote(note.summary.id.reference, enabled: enabled,
                                                              expectedCurrent: previous,
                                                              allowShared: write.allowShared)
             captured = value
@@ -380,14 +380,13 @@ struct ScanAddCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "scanAdd", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeScanResult?
-        let result = try SafetyExecutor.run(options: write, operation: "scanAdd", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "scanAdd", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan,
-                                            capturePrivatePayloads: !backend.isFake,
                                             finishArguments: { ["page_sha256": finalHashes] }) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "scanned documents") }
             let pages = perspectiveCorrect ? try sourcePages.map(ScanCorrection.correctedPage) : sourcePages
             finalHashes = pages.map(\.sha256).joined(separator: ",")
-            let value = try NativeNotesWriter().insertScan(note.summary.id.uuid, pages: pages, position: position,
+            let value = try NativeNotesWriter().insertScan(note.summary.id.reference, pages: pages, position: position,
                                                            allowShared: write.allowShared)
             captured = value
             return value.write.writeResult
@@ -443,10 +442,10 @@ struct ScanAppendCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "scanAppend", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeScanResult?
-        let result = try SafetyExecutor.run(options: write, operation: "scanAppend", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "scanAppend", arguments: arguments,
                                             note: note, allowedPaths: [note.summary.folderPath],
                                             destructive: true, plan: plan,
-                                            capturePrivatePayloads: !backend.isFake, finishArguments: {
+                                            finishArguments: {
             var values = ["page_sha256": finalHashes]
             if let captured {
                 values["created_page_ids"] = captured.pageAttachmentIDs.joined(separator: ",")
@@ -458,7 +457,7 @@ struct ScanAppendCommand: ParsableCommand {
             let pages = perspectiveCorrect ? try sourcePages.map(ScanCorrection.correctedPage) : sourcePages
             finalHashes = pages.map(\.sha256).joined(separator: ",")
             let value = try NativeNotesWriter().appendScanPages(
-                note.summary.id.uuid, attachmentID: attachmentID, pages: pages,
+                note.summary.id.reference, attachmentID: attachmentID, pages: pages,
                 expectedPageIDs: previousPageIDs, allowShared: write.allowShared)
             captured = value
             return value.write.writeResult
@@ -491,11 +490,10 @@ struct MapAddCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "mapAdd", target: note.summary.id.uuid, arguments: arguments,
                               resultingHTML: SafetyExecutor.html(note), engine: "native")
         var captured: NativeActionResult?
-        let result = try SafetyExecutor.run(options: write, operation: "mapAdd", arguments: arguments,
-                                            note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan,
-                                            capturePrivatePayloads: !backend.isFake) {
+        let result = try SafetyExecutor.run(backend, options: write, operation: "mapAdd", arguments: arguments,
+                                            note: note, allowedPaths: [note.summary.folderPath], destructive: true, plan: plan) {
             if backend.isFake { return FakeParityWrite.result(note, storing: "map cards") }
-            let value = NativeActionResult(try NativeNotesWriter().insertMap(note.summary.id.uuid, url: parsed, position: position,
+            let value = NativeActionResult(try NativeNotesWriter().insertMap(note.summary.id.reference, url: parsed, position: position,
                                                                              allowShared: write.allowShared))
             captured = value
             return value.result
@@ -533,7 +531,7 @@ struct FolderGroupByDateCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "folderDateGrouping", target: folder.id, arguments: arguments,
                               resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "folderDateGrouping", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "folderDateGrouping", arguments: arguments,
                                             allowedPaths: [folder.path], plan: plan) {
             if backend.isFake { return FakeParityWrite.folder(folder, storing: "folder date grouping") }
             let value = try writer.setFolderDateGrouping(folder.id, type: enabled ? 2 : 1,
@@ -567,7 +565,7 @@ private func runSettingWrite(options: GlobalOptions, write: WriteOptions, operat
     let plan = DryRunPlan(operation: operation, target: "Notes settings", arguments: recorded,
                           resultingHTML: nil, engine: "native")
     var captured: NativeWriteResult?
-    let result = try SafetyExecutor.run(options: write, operation: operation, arguments: recorded,
+    let result = try SafetyExecutor.run(backend, options: write, operation: operation, arguments: recorded,
                                         allowedPaths: [], plan: plan) {
         if backend.isFake { return FakeParityWrite.setting(description) }
         let value = try action(); captured = value; return value.writeResult
@@ -827,7 +825,7 @@ struct DefaultParagraphStyleCommand: ParsableCommand {
         let plan = DryRunPlan(operation: "defaultParagraphStyle", target: "Notes settings", arguments: arguments,
                               resultingHTML: nil, engine: "native")
         var captured: NativeWriteResult?
-        let result = try SafetyExecutor.run(options: write, operation: "defaultParagraphStyle", arguments: arguments,
+        let result = try SafetyExecutor.run(backend, options: write, operation: "defaultParagraphStyle", arguments: arguments,
                                             allowedPaths: [], plan: plan) {
             if backend.isFake { return FakeParityWrite.setting("the default paragraph style") }
             let value = try writer.setDefaultParagraphStyle(set, expectedCurrent: previous)

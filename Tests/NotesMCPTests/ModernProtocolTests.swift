@@ -364,8 +364,8 @@ final class ModernProtocolTests: XCTestCase {
         let server = MCPServer(reader: InMemoryNotes.sample(), allowNative: true, nativeHandler: { _, arguments in
             started.signal()
             _ = release.wait(timeout: .now() + 5)
-            return try MCPNativeResult(result: WriteResult(outcome: .verified,
-                                                           noteID: NoteID(uuid: arguments["ref"] as? String ?? "welcome")),
+            XCTAssertEqual(arguments["ref"] as? String, "id:welcome")
+            return try MCPNativeResult(result: WriteResult(outcome: .verified, noteID: NoteID(uuid: "welcome")),
                                        value: ["ok": true])
         }, stateRoot: root)
         let connection = server.makeConnection()

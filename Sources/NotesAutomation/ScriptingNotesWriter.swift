@@ -106,31 +106,31 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         try write("createNote", fields: ["title": title, "folder": try folderRef(folder)], markdown: markdown)
     }
     public func appendToNote(_ ref: String, markdown: String) throws -> WriteResult {
-        try write("appendToNote", fields: ["ref": resolve(ref)], markdown: markdown, uuid: UUID(uuidString: ref)?.uuidString)
+        try write("appendToNote", fields: ["ref": resolve(ref)], markdown: markdown, uuid: stableUUID(ref))
     }
     public func replaceBody(_ ref: String, markdown: String) throws -> WriteResult {
         try replaceBody(ref, markdown: markdown, allowAttachmentLoss: false)
     }
     public func replaceBody(_ ref: String, markdown: String, allowAttachmentLoss: Bool) throws -> WriteResult {
-        try write("replaceBody", fields: ["ref": resolve(ref), "allowAttachmentLoss": allowAttachmentLoss ? "true" : "false"], markdown: markdown, uuid: UUID(uuidString: ref)?.uuidString)
+        try write("replaceBody", fields: ["ref": resolve(ref), "allowAttachmentLoss": allowAttachmentLoss ? "true" : "false"], markdown: markdown, uuid: stableUUID(ref))
     }
     public func renameNote(_ ref: String, title: String) throws -> WriteResult {
-        try write("renameNote", fields: ["ref": resolve(ref), "title": title], uuid: UUID(uuidString: ref)?.uuidString)
+        try write("renameNote", fields: ["ref": resolve(ref), "title": title], uuid: stableUUID(ref))
     }
     public func moveNote(_ ref: String, toFolder: String) throws -> WriteResult {
-        try write("moveNote", fields: ["ref": resolve(ref), "folder": try folderRef(toFolder)], uuid: UUID(uuidString: ref)?.uuidString)
+        try write("moveNote", fields: ["ref": resolve(ref), "folder": try folderRef(toFolder)], uuid: stableUUID(ref))
     }
     /// On macOS 27.2.1 (26B131), live tests confirmed that `delete` moves the note
     /// to Recently Deleted. Notes still exposes it in app.notes, so each call
     /// checks its current folder and rejects a second delete. Trash is never emptied.
     /// Shared notes and accounts that are not upgraded are rejected.
     public func deleteNote(_ ref: String) throws -> WriteResult {
-        try write("deleteNote", fields: ["ref": resolve(ref)], uuid: UUID(uuidString: ref)?.uuidString)
+        try write("deleteNote", fields: ["ref": resolve(ref)], uuid: stableUUID(ref))
     }
     public func deleteNote(_ ref: String, allowedFolderIDs: [String]) throws -> WriteResult {
         guard !allowedFolderIDs.isEmpty else { throw NotesError("stale_folder", "The allowed folder subtree is empty.") }
         let encoded = String(decoding: try JSONEncoder().encode(allowedFolderIDs), as: UTF8.self)
-        return try write("deleteNote", fields: ["ref": resolve(ref), "allowedFolderIDsJSON": encoded], uuid: UUID(uuidString: ref)?.uuidString)
+        return try write("deleteNote", fields: ["ref": resolve(ref), "allowedFolderIDsJSON": encoded], uuid: stableUUID(ref))
     }
     public func createFolder(name: String, parent: String? = nil, account: String? = nil) throws -> WriteResult {
         try validateFolderName(name)
@@ -153,7 +153,7 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         let titleRange = try headingMatches(current).first(where: { $0.level == 1 }).flatMap { Range($0.range, in: current) }
         let boundary = current.range(of: "</h1>", options: .caseInsensitive)?.upperBound ?? titleRange?.upperBound ?? current.startIndex
         let html = String(current[..<boundary]) + addition + String(current[boundary...])
-        return try writeHTML("prependToNote", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: UUID(uuidString: ref)?.uuidString)
+        return try writeHTML("prependToNote", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: stableUUID(ref))
     }
     public func insertUnderHeading(_ ref: String, heading: String, markdown: String, allowAttachmentLoss: Bool = false) throws -> WriteResult {
         let target = try resolve(ref), current = try editableHTML(target, allowAttachmentLoss: allowAttachmentLoss)
@@ -162,7 +162,7 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         guard let matchedRange = Range(match.range, in: current) else { throw NotesError("invalid_note_html", "The note heading range was invalid.") }
         let index = matchedRange.upperBound
         let html = String(current[..<index]) + MarkdownToNotesHTML.convert(markdown).html + String(current[index...])
-        return try writeHTML("insertUnderHeading", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: UUID(uuidString: ref)?.uuidString)
+        return try writeHTML("insertUnderHeading", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: stableUUID(ref))
     }
     public func replaceSection(_ ref: String, heading: String, markdown: String, allowAttachmentLoss: Bool = false) throws -> WriteResult {
         let target = try resolve(ref), current = try editableHTML(target, allowAttachmentLoss: allowAttachmentLoss)
@@ -174,7 +174,7 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         let next = headings.dropFirst(index + 1).first(where: { $0.level <= match.level })?.range.lowerBound ?? current.utf16.count
         guard let end = Range(NSRange(location: next, length: 0), in: current)?.lowerBound else { throw NotesError("invalid_note_html", "The note section range was invalid.") }
         let html = String(current[..<start]) + MarkdownToNotesHTML.convert(markdown).html + String(current[end...])
-        return try writeHTML("replaceSection", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: UUID(uuidString: ref)?.uuidString)
+        return try writeHTML("replaceSection", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: stableUUID(ref))
     }
     public func replaceText(_ ref: String, find: String, replacement: String, allowAttachmentLoss: Bool = false) throws -> WriteResult {
         guard !find.isEmpty else { throw NotesError("invalid_find", "Find text cannot be empty.") }
@@ -182,7 +182,7 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         let escapedFind = MarkdownToNotesHTML.escape(find), escapedReplacement = MarkdownToNotesHTML.escape(replacement)
         guard current.contains(escapedFind) else { throw NotesError("text_not_found", "The requested text was not found in one HTML text run.") }
         let html = current.replacingOccurrences(of: escapedFind, with: escapedReplacement)
-        return try writeHTML("replaceText", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: UUID(uuidString: ref)?.uuidString)
+        return try writeHTML("replaceText", ref: target, html: html, allowAttachmentLoss: allowAttachmentLoss, uuid: stableUUID(ref))
     }
     public func showInNotes(_ ref: String, separately: Bool = false) throws {
         _ = try execute(separately ? "showSeparately" : "show", fields: ["ref": resolve(ref)], isWrite: false)
@@ -212,8 +212,14 @@ public final class ScriptingNotesWriter: NotesWriting, Sendable {
         return isDeleted
     }
 
+    private func stableUUID(_ ref: String) -> String? {
+        if case .identifier(let value, _) = NoteReference.parse(ref) { return UUID(uuidString: value)?.uuidString }
+        return UUID(uuidString: ref)?.uuidString
+    }
+
     private func resolve(_ ref: String) throws -> String {
         if ref.hasPrefix("x-coredata://") { return ref }
+        if case .identifier(let id, _) = NoteReference.parse(ref), id.hasPrefix("x-coredata://") { return id }
         if let mapped = try resolver?(ref), mapped.hasPrefix("x-coredata://") { return mapped }
         throw NotesError("note_not_found", "The note reference could not be resolved.", hint: "Supply an x-coredata ID or a resolver backed by NotesReading.")
     }

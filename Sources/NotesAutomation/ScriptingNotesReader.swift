@@ -84,6 +84,11 @@ public final class ScriptingNotesReader: NotesReading, @unchecked Sendable {
         return notes
     }
 
+    public func noteForWriteCheck(id: String) throws -> Note {
+        lock.withLock { cachedSnapshot = nil; cachedAt = nil }
+        return try note("id:" + id)
+    }
+
     public func note(_ ref: String) throws -> Note {
         let value = try snapshot()
         let item = try NoteReference.resolve(ref, identifiers: { candidate in

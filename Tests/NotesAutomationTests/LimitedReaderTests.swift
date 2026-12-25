@@ -81,6 +81,17 @@ final class LimitedReaderTests: XCTestCase {
         XCTAssertEqual(runner.calls.count, 2)
     }
 
+    func testWriteCheckBypassesWarmCacheAndRefreshesFollowingReads() throws {
+        let updated = snapshot.replacingOccurrences(of: "Revenue & costs", with: "Edited in Notes")
+        let runner = StubRunner([ScriptOutput(stdout: snapshot), ScriptOutput(stdout: updated)])
+        let reader = ScriptingNotesReader(runner: runner, snapshotTTL: 60, permissionCheck: {})
+        let original = try reader.note("Quarterly plan")
+        let current = try reader.noteForWriteCheck(id: original.summary.id.uuid)
+        XCTAssertEqual(current.document?.text, "Quarterly plan\n\nEdited in Notes")
+        XCTAssertEqual(try reader.note("Quarterly plan").document?.text, current.document?.text)
+        XCTAssertEqual(runner.calls.count, 2)
+    }
+
     func testWarmSnapshotChecksPermissionAndDropsCachedBodiesOnDenial() throws {
         let checks = Recorder()
         let updated = snapshot.replacingOccurrences(of: "Revenue & costs", with: "Updated")

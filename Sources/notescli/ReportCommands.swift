@@ -45,7 +45,7 @@ struct ReportCreate: ParsableCommand {
                               resultingHTML: SafetyExecutor.bodyHTML(title: title, markdown: markdown),
                               engine: "native")
         var captured: NativeReportResult?
-        let result = try SafetyExecutor.run(
+        let result = try SafetyExecutor.run(backend,
             options: write, operation: "createReport",
             arguments: ["title": title, "file": source.path, "folder": target.folder.id,
                         "tags": reportTags.joined(separator: ","), "replace": String(replace),

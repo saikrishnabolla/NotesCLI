@@ -114,6 +114,207 @@ private final class SyntheticLibrary {
 }
 
 final class SQLiteNotesStoreTests: XCTestCase {
+    func testDirectReadMatchesSnapshotAndDoesNotCacheOrWrite() throws {
+        let fixture = try SyntheticLibrary()
+        let original = try fixture.store()
+        let before = try Data(contentsOf: fixture.database)
+        let wal = URL(fileURLWithPath: fixture.database.path + "-wal")
+        let walBefore = try Data(contentsOf: wal)
+        let shm = URL(fileURLWithPath: fixture.database.path + "-shm")
+        let shmBefore = try Data(contentsOf: shm)
+        let direct = try XCTUnwrap(SQLiteNotesStore.directRecent(5, databaseURL: fixture.database))
+        let expected = try ReadCursorPaging.page(original, query: .init(), sort: .modified, cursor: nil, limit: 5)
+        XCTAssertEqual(direct.notes, expected.notes)
+        XCTAssertEqual(try direct.nextCursor.map(StableCursor.decode)?.id, try expected.nextCursor.map(StableCursor.decode)?.id)
+        let directNote = try XCTUnwrap(SQLiteNotesStore.directNote("#21", databaseURL: fixture.database))
+        XCTAssertEqual(directNote.document?.text, "Second\nBody-only needle 😀")
+        XCTAssertEqual(NoteRevision.value(directNote), try NoteRevision.value(original.note("#21")))
+        XCTAssertNil(try SQLiteNotesStore.directNote("n20", databaseURL: fixture.database))
+        let locked = try XCTUnwrap(SQLiteNotesStore.directNote("id:22", databaseURL: fixture.database))
+        XCTAssertTrue(locked.summary.isLocked); XCTAssertNil(locked.document)
+        XCTAssertEqual(try Data(contentsOf: fixture.database), before)
+        XCTAssertEqual(try Data(contentsOf: wal), walBefore)
+        XCTAssertEqual(try Data(contentsOf: shm), shmBefore)
+        XCTAssertThrowsError(try SQLiteNotesStore.directNote("n25", databaseURL: fixture.database)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "body_unavailable")
+        }
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1='#21' WHERE Z_PK=26")
+        XCTAssertThrowsError(try SQLiteNotesStore.directNote("#21", databaseURL: fixture.database)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "ambiguous_reference")
+        }
+        XCTAssertEqual(try original.summary("#21").id.uuid, "N2")
+    }
+
+    func testScopedReadsLeaveClosedDatabaseWithoutSidecars() throws {
+        let fixture = try SyntheticLibrary()
+        try fixture.sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        XCTAssertEqual(sqlite3_close(fixture.connection), SQLITE_OK)
+        fixture.connection = nil
+        // macOS can retain both sidecars after the last connection closes.
+        // A fresh copy of the checkpointed database has neither.
+        let database = fixture.directory.appendingPathComponent("Closed.sqlite")
+        try FileManager.default.copyItem(at: fixture.database, to: database)
+        let before = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).sorted()
+        XCTAssertFalse(before.contains(where: { $0.hasPrefix("Closed.sqlite-") }))
+        XCTAssertNotNil(try SQLiteNotesStore.directNote("n21", databaseURL: database))
+        XCTAssertNotNil(try SQLiteNotesStore.directRecent(2, databaseURL: database))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).sorted(), before)
+    }
+
+    func testUnsupportedDirectReferencesFallBackBeforeAccessingTheDatabase() throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for ref in ["Second", "title:#21", "id:café", "id:x-coredata://STORE-UUID/ICNote/p21", "id:X-COREDATA://STORE-UUID/ICNote/p21"] {
+            XCTAssertNil(try SQLiteNotesStore.directNote(ref, databaseURL: missing), ref)
+        }
+        XCTAssertThrowsError(try SQLiteNotesStore.directNote("#21", databaseURL: missing)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "full_disk_access_denied")
+        }
+    }
+
+    func testLockedPreviewIsAbsentFromListsAndPlainSearch() throws {
+        let fixture = try SyntheticLibrary()
+        let reader = try fixture.store()
+        XCTAssertEqual(try reader.summary("LOCKED").snippet, "")
+        XCTAssertTrue(try reader.notes(.init(text: "Locked preview")).isEmpty)
+        let page = try XCTUnwrap(SQLiteNotesStore.directRecent(10, databaseURL: fixture.database))
+        XCTAssertEqual(page.notes.first(where: \.isLocked)?.snippet, "")
+    }
+
+    func testLockedNoteHidesTagsChecklistStateAndScanMarkup() throws {
+        let fixture = try SyntheticLibrary()
+        try fixture.sql("""
+        ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZHASCHECKLISTINPROGRESS INTEGER;
+        ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZMARKUPMODELDATA BLOB;
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZHASCHECKLISTINPROGRESS=1 WHERE Z_PK=20;
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZMARKUPMODELDATA=X'0102' WHERE Z_PK=33;
+        """)
+        let unlocked = try fixture.store()
+        XCTAssertEqual(try unlocked.scanMarkupPayloads("n20")["photo"], Data([1, 2]))
+        XCTAssertEqual(try unlocked.summary("n20").hasChecklistInProgress, true)
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZISPASSWORDPROTECTED=1 WHERE Z_PK=20")
+        let reader = try fixture.store(refresh: true)
+        let summary = try reader.summary("n20")
+        XCTAssertTrue(summary.isLocked)
+        XCTAssertTrue(summary.tags.isEmpty)
+        XCTAssertFalse(summary.hasChecklist)
+        XCTAssertNil(summary.hasChecklistInProgress)
+        XCTAssertEqual(summary.attachmentCount, 2)
+        XCTAssertTrue(try reader.tags().isEmpty)
+        XCTAssertTrue(try reader.notes(.init(tag: "work")).isEmpty)
+        XCTAssertTrue(try reader.notes(.init(attachmentKinds: ["checklist"])).isEmpty)
+        XCTAssertThrowsError(try reader.scanMarkupPayloads("n20")) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "note_locked")
+        }
+        let page = try XCTUnwrap(SQLiteNotesStore.directRecent(10, databaseURL: fixture.database))
+        XCTAssertEqual(page.notes.first { $0.id.uuid == "N1" }, summary)
+    }
+
+    func testDeletedAncestorsHideNestedNotesFromFullAndDirectReads() throws {
+        for marker in ["ZFOLDERTYPE=1", "ZISRECENTLYDELETED=1", "ZISRECENTLYDELETED=0,ZISTRASH=1",
+                       "ZIDENTIFIER='RecentlyDeleted-folder'", "ZMARKEDFORDELETION=1"] {
+            let fixture = try SyntheticLibrary()
+            try fixture.sql("""
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZISRECENTLYDELETED INTEGER;
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZISTRASH INTEGER;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET \(marker) WHERE Z_PK=10;
+            INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZIDENTIFIER,ZTITLE2,ZOWNER,ZPARENT)
+              VALUES (14,202,'middle','Middle',1,10);
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZPARENT=14 WHERE Z_PK=11;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDER=11 WHERE Z_PK=27;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDER=NULL WHERE Z_PK IN (25,26);
+            """)
+            let reader = try fixture.store()
+            let folders = try reader.folders()
+            XCTAssertFalse(folders.contains { ["middle", "child"].contains($0.id) }, marker)
+            if marker == "ZMARKEDFORDELETION=1" {
+                XCTAssertFalse(folders.contains { $0.id == "root" })
+            } else {
+                XCTAssertEqual(folders.first { $0.name == "Work" }?.isRecentlyDeleted, true, marker)
+            }
+            XCTAssertEqual(try reader.notes().map(\.id.uuid), ["DUP1", "MISSING"], marker)
+            XCTAssertTrue(try reader.summary("n27").isDeleted, marker)
+            XCTAssertEqual(try reader.summary("Duplicate").id.uuid, "DUP1", marker)
+            let page = try XCTUnwrap(SQLiteNotesStore.directRecent(1, databaseURL: fixture.database))
+            XCTAssertEqual(page.notes.map(\.id.uuid), ["DUP1"], marker)
+            XCTAssertNotNil(page.nextCursor, marker)
+            XCTAssertEqual(try SQLiteNotesStore.directNote("n27", databaseURL: fixture.database)?.summary.isDeleted, true, marker)
+        }
+    }
+
+    func testScopedReadsFallBackForUnownedAttachmentsAndDeletedAncestors() throws {
+        let fixture = try SyntheticLibrary()
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZNOTE1=NULL,ZNOTE=NULL WHERE Z_ENT IN (204,205)")
+        XCTAssertNil(try SQLiteNotesStore.directNote("n20", databaseURL: fixture.database))
+        XCTAssertTrue(try fixture.store().note("n20").attachments.contains { $0.id == "photo" })
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZMODIFICATIONDATE1=42 WHERE Z_ENT=201")
+        let full = try fixture.store(refresh: true)
+        let page = try XCTUnwrap(SQLiteNotesStore.directRecent(2, databaseURL: fixture.database))
+        XCTAssertEqual(page.notes, Array(try full.notes().prefix(2)))
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZMARKEDFORDELETION=1 WHERE Z_PK=10")
+        try fixture.sql("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i+1 FROM n WHERE i<124) INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,Z_ENT,ZIDENTIFIER,ZFOLDER,ZMODIFICATIONDATE1) SELECT i,201,'removed-'||i,11,2000+i FROM n")
+        XCTAssertNil(try SQLiteNotesStore.directRecent(2, databaseURL: fixture.database))
+    }
+
+    func testDeferredBodiesKeepOriginalWALViewAcrossRefresh() throws {
+        let fixture = try SyntheticLibrary()
+        try fixture.sql("UPDATE ZICNOTEDATA SET ZNOTE=NULL WHERE Z_PK=121")
+        let original = try fixture.store()
+        try fixture.sql("DELETE FROM ZICNOTEDATA WHERE Z_PK=121; UPDATE ZICCLOUDSYNCINGOBJECT SET ZNOTEDATA=NULL WHERE Z_PK=21")
+        try fixture.body(21, "New body")
+        let fresh = try fixture.store(refresh: true)
+        XCTAssertEqual(try original.note("N2").document?.text, "Second\nBody-only needle 😀")
+        XCTAssertEqual(try fresh.note("N2").document?.text, "New body")
+        var locked = try original.summary("LOCKED")
+        locked.isLocked = false
+        XCTAssertNil(try original.note(for: locked).document)
+    }
+
+    func testPrivateDatabaseLivesUntilItsFinalDeferredRead() throws {
+        let fixture = try SyntheticLibrary()
+        for scope: SQLiteSnapshot.Scope? in [nil, .note(value: "N2", number: 21, matchTitle: false)] {
+            var library: StoreLibrary? = try SQLiteSnapshot.load(fixture.database, scope: scope)
+            var payloads = library?.payloads
+            let directory = try XCTUnwrap(payloads?.directory.url)
+            let copy = directory.appendingPathComponent("NoteStore.sqlite")
+            let bodyKey = try XCTUnwrap(library?.bodyRows[21]?.int("Z_PK"))
+            library = nil
+            let fm = FileManager.default
+            XCTAssertEqual(try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int, 0o600)
+            XCTAssertEqual(try NotesDecoder.plainText(XCTUnwrap(payloads?.body(bodyKey))), "Second\nBody-only needle 😀")
+            payloads = nil
+            XCTAssertFalse(fm.fileExists(atPath: directory.path))
+        }
+    }
+
+    func testNewReaderChecksForLockChangesBeforeReusingACachedSnapshot() throws {
+        let fixture = try SyntheticLibrary()
+        let original = try fixture.store()
+        let candidate = try original.summary("n21")
+        let cached = try SnapshotCache.shared.load(fixture.database, refresh: false)
+        XCTAssertTrue(try SnapshotCache.shared.load(fixture.database, refresh: false).payloads === cached.payloads)
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZISPASSWORDPROTECTED=1 WHERE Z_PK=21")
+        let fresh = try fixture.store()
+        XCTAssertNotEqual(original.indexRevision(), fresh.indexRevision())
+        let locked = try fresh.note(for: candidate)
+        XCTAssertTrue(locked.summary.isLocked)
+        XCTAssertNil(locked.document)
+        XCTAssertEqual(try original.note(for: candidate).document?.text, "Second\nBody-only needle 😀")
+    }
+
+    func testLimitedPagesWithEqualDatesHaveNoGaps() throws {
+        let fixture = try SyntheticLibrary()
+        try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZMODIFICATIONDATE1=42 WHERE Z_ENT=201")
+        let store = try fixture.store()
+        var cursor: String?, ids: [String] = []
+        repeat {
+            let page = try ReadCursorPaging.page(store, query: .init(), sort: .modified, cursor: cursor, limit: 2)
+            ids += page.notes.map(\.id.uuid)
+            cursor = page.nextCursor
+        } while cursor != nil && ids.count <= 6
+        XCTAssertEqual(ids, try store.notes().map(\.id.uuid))
+    }
+
     func testPasswordLockedV1BodyDecryptsOnlyWithExplicitPassword() throws {
         let fixture = try SyntheticLibrary()
         try fixture.sql("""
@@ -353,6 +554,49 @@ final class SQLiteNotesStoreTests: XCTestCase {
         }
     }
 
+    func testInternalAttachmentLookupsIgnoreTitlesMatchingAUUID() throws {
+        let fixture = try SyntheticLibrary()
+        let id = UUID().uuidString
+        try fixture.sql("""
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZIDENTIFIER='\(id)' WHERE Z_PK=20;
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1='\(id)' WHERE Z_PK=21;
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZSMARTFOLDERQUERYJSON='{"mention":true}' WHERE Z_PK=13;
+        """)
+        let reader = try fixture.store()
+        XCTAssertThrowsError(try reader.attachments(id)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "ambiguous_reference")
+        }
+        XCTAssertThrowsError(try SQLiteNotesStore.directNote(id, databaseURL: fixture.database)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "ambiguous_reference")
+        }
+        XCTAssertEqual(try reader.notes(.init(attachmentKinds: ["image"])).map(\.id.uuid), [id])
+        XCTAssertEqual(try reader.attachmentKindCounts()["image"], 1)
+        XCTAssertEqual(try reader.smartFolders(evaluate: true).first?.matchingNoteIDs, [id])
+    }
+
+    func testAnchorsAndSyncChecksKeepTheResolvedIDWhenAnotherTitleMatches() throws {
+        let fixture = try SyntheticLibrary()
+        let id = UUID().uuidString
+        try fixture.sql("""
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZIDENTIFIER='\(id)' WHERE Z_PK=21;
+        UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1='\(id)' WHERE Z_PK=20;
+        """)
+        let reader = try fixture.store()
+        XCTAssertThrowsError(try reader.summary(id)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "ambiguous_reference")
+        }
+        XCTAssertEqual(try reader.summary("id:" + id).id.uuid, id)
+        let anchors = ParagraphAnchorStore(url: fixture.directory.appendingPathComponent("anchors.sqlite"))
+        let anchor = try anchors.add(note: reader.note("n21"), offset: 0)
+        XCTAssertEqual(try anchors.resolve(anchor.id, reader: reader).anchor.noteID, id)
+        XCTAssertThrowsError(try NotesSyncWaiter.wait(for: id, timeout: 0, databaseURL: fixture.database)) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "ambiguous_reference")
+        }
+        let result = try NotesSyncWaiter.wait(for: "n21", timeout: 0.05, databaseURL: fixture.database, pollInterval: 0.05)
+        XCTAssertEqual(result.status, "timed_out")
+        XCTAssertEqual(result.noteID, id)
+    }
+
     func testNotesInDeletedFolderStayDeleted() throws {
         let fixture = try SyntheticLibrary()
         try fixture.sql("""
@@ -458,7 +702,8 @@ final class SQLiteNotesStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf:fixture.database),beforeDB)
         XCTAssertEqual(try Data(contentsOf:URL(fileURLWithPath:fixture.database.path + "-wal")),beforeWAL)
         try fixture.sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1='Changed' WHERE Z_PK=21")
-        XCTAssertEqual(try fixture.store().note("N2").summary.title,"Second")
+        XCTAssertEqual(try store.note("N2").summary.title,"Second")
+        XCTAssertEqual(try fixture.store().note("N2").summary.title,"Changed")
         XCTAssertEqual(try SQLiteNotesStore(databaseURL:fixture.database,refresh:true).note("N2").summary.title,"Changed")
     }
 
@@ -614,7 +859,10 @@ final class SQLiteNotesStoreTests: XCTestCase {
         XCTAssertEqual(try store.note("N1").summary.title,"First")
         XCTAssertEqual(try store.note("N1").summary.folderPath,["Work","Archive"])
         try FileManager.default.removeItem(at:fixture.database)
-        XCTAssertEqual(try fixture.store().notes().count,6)
+        XCTAssertEqual(try store.notes().count,6)
+        XCTAssertThrowsError(try fixture.store()) {
+            XCTAssertEqual(($0 as? NotesError)?.code, "full_disk_access_denied")
+        }
     }
 
     func testLiveStoreRefreshesAfterDatabaseChanges() throws {

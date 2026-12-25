@@ -58,7 +58,7 @@ final class RecordingSummaryDeleteTests: XCTestCase {
             "attachment_id": "recording-1",
         ])
 
-        XCTAssertEqual(dispatched["ref"] as? String, "welcome")
+        XCTAssertEqual(dispatched["ref"] as? String, "id:welcome")
         XCTAssertEqual(dispatched["attachment_id"] as? String, "recording-1")
         let structured = try XCTUnwrap(response["structuredContent"] as? [String: Any])
         XCTAssertNotNil(structured["journalID"])

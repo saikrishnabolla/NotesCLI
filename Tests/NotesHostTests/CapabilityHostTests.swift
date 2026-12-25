@@ -55,9 +55,36 @@ final class CapabilityHostTests: XCTestCase {
             }
             try server.start()
             XCTAssertEqual(CapabilityHostClient.notesAccessReady(socketURL: socket), expected)
+            XCTAssertEqual(CapabilityHostClient.notesAccessReady(socketURL: socket, expectedPeer: getpid()), expected)
+            XCTAssertNil(CapabilityHostClient.notesAccessReady(socketURL: socket, expectedPeer: getppid()))
             server.stop()
             XCTAssertNil(CapabilityHostClient.notesAccessReady(socketURL: socket))
         }
+    }
+
+    func testCaptureChecksTheExpectedPeerBeforeSendingArguments() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("nch-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socket = root.appendingPathComponent("host.sock")
+        let arguments = ["list", "--json"]
+        let response = #"{"notes":[]}"#
+        let server = CapabilityHostServer(socketURL: socket) { request, descriptors, connection in
+            defer { descriptors.forEach { close($0) }; close(connection) }
+            XCTAssertEqual(request.arguments, arguments, "A mismatched peer must not receive the search text")
+            _ = response.withCString { write(descriptors[1], $0, strlen($0)) }
+            CapabilityHostServer.reply(CapabilityHostReply(exitCode: 0), socket: connection)
+        }
+        try server.start()
+        defer { server.stop() }
+        XCTAssertThrowsError(try CapabilityHostClient.capture(arguments: ["search", "fixture"], socketURL: socket,
+                                                             replyTimeoutSeconds: 2, expectedPeer: getppid())) { error in
+            guard case CapabilityHostError.unavailable = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        let output = try CapabilityHostClient.capture(arguments: arguments, socketURL: socket,
+                                                      replyTimeoutSeconds: 2, expectedPeer: getpid())
+        XCTAssertEqual(output.exitCode, 0)
+        XCTAssertEqual(output.stdout, Data(response.utf8))
     }
 
     func testPublicAppPathUsesNewNameAndKeepsLegacyMigrationPath() {
@@ -78,6 +105,19 @@ final class CapabilityHostTests: XCTestCase {
         let request = CapabilityHostRequest(arguments: ["list"], workingDirectory: "/tmp")
         XCTAssertEqual(request.protocolVersion, 2)
         XCTAssertEqual(request.clientVersion, notesCLIVersion)
+    }
+
+    func testRequestForwardsDirectReadAndRecentTitleOptOuts() throws {
+        for (key, value) in [("NOTESCLI_DISABLE_DIRECT_READS", "1"), ("NOTESCLI_HOME_RECENT", "0")] {
+            let previous = ProcessInfo.processInfo.environment[key]
+            XCTAssertEqual(setenv(key, value, 1), 0)
+            defer {
+                if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+            }
+            let request = CapabilityHostRequest(arguments: ["--json"], workingDirectory: "/tmp")
+            XCTAssertEqual(request.environment[key], value)
+            try request.validate()
+        }
     }
 
     func testVersionMismatchExplainsHowToUpgradeTheHost() {

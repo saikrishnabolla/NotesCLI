@@ -1,8 +1,8 @@
 class Notescli < Formula
   desc "CLI and MCP server for Apple Notes"
   homepage "https://github.com/saikrishnabolla/NotesCLI"
-  url "https://github.com/saikrishnabolla/NotesCLI/releases/download/v1.1.17/notescli-1.1.17-macos-universal.tar.gz"
-  sha256 "dbeb16c3fc34c1fd515666585381cbc1179e873eca975db583ce8dc126fedc88"
+  url "https://github.com/saikrishnabolla/NotesCLI/releases/download/v1.2.0/notescli-1.2.0-macos-universal.tar.gz"
+  sha256 "4c8bf60336e52d4cd4ed753e7ebda4c971ff184ce081e877fd5bbe748b374b51"
   license "MIT"
 
   depends_on macos: :sonoma

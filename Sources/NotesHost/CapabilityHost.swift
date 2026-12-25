@@ -40,7 +40,7 @@ public struct CapabilityHostRequest: Codable, Sendable {
     public static let maximumEncodedBytes = 1_048_576
     public static let allowedEnvironmentKeys: Set<String> = [
         "TERM", "NO_COLOR", "LANG", "LC_ALL", "TZ", "SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT",
-        "NOTESCLI_BACKEND", "NOTESCLI_ENGINE", "NOTESCLI_WRITE_FOLDERS",
+        "NOTESCLI_BACKEND", "NOTESCLI_ENGINE", "NOTESCLI_WRITE_FOLDERS", "NOTESCLI_DISABLE_DIRECT_READS", "NOTESCLI_HOME_RECENT",
     ]
     public var protocolVersion: Int
     public var clientVersion: String
@@ -114,7 +114,10 @@ public enum CapabilityHostPolicy {
                 && (prefix == [command, "--json", "--"] || prefix == [command, "--json", "--backend", "default", "--"])
         }
         guard allowedCommands.contains(command) else { return false }
-        if containsPathOption(arguments) {
+        // A single search term after the option terminator is literal text.
+        // Keep checking every option before it and all other commands in full.
+        let literalSearch = command == "search" && arguments.dropLast().last == "--"
+        if containsPathOption(literalSearch ? Array(arguments.dropLast()) : arguments) {
             let lockedAttachmentExport = command == "attachments" &&
                 containsOption("--password-stdin", in: arguments) &&
                 containsOption("--save", in: arguments) &&
@@ -272,7 +275,7 @@ public enum CapabilityHostClient {
 
     public static func run(arguments: [String], socketURL: URL = CapabilityHostPaths.socket,
                            descriptors: [Int32] = [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO],
-                           replyTimeoutSeconds: Int? = nil) throws -> Int32 {
+                           replyTimeoutSeconds: Int? = nil, expectedPeer: pid_t? = nil) throws -> Int32 {
         guard descriptors.count == 3 else { throw CapabilityHostError.protocolFailure("Three standard descriptors are required.") }
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw CapabilityHostError.unavailable("Could not connect to Notes CLI.") }
@@ -290,6 +293,14 @@ public enum CapabilityHostClient {
         }
         guard connected == 0 else {
             throw CapabilityHostError.unavailable("Notes CLI is not running. Open Notes CLI or run 'notescli onboard' to repair it.")
+        }
+        if let expectedPeer {
+            var peer: pid_t = 0
+            var length = socklen_t(MemoryLayout.size(ofValue: peer))
+            guard expectedPeer > 0, getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &peer, &length) == 0,
+                  length == MemoryLayout<pid_t>.size, peer == expectedPeer else {
+                throw CapabilityHostError.unavailable("The running copy of Notes CLI doesn’t match the installed background service.")
+            }
         }
         var data = try JSONEncoder().encode(CapabilityHostRequest(
             arguments: arguments,
@@ -310,11 +321,11 @@ public enum CapabilityHostClient {
         return exitCode
     }
 
-    public static func notesAccessReady(socketURL: URL = CapabilityHostPaths.socket) -> Bool? {
+    public static func notesAccessReady(socketURL: URL = CapabilityHostPaths.socket, expectedPeer: pid_t? = nil) -> Bool? {
         guard let null = FileHandle(forUpdatingAtPath: "/dev/null") else { return nil }
         defer { try? null.close() }
         let status = try? run(arguments: CapabilityHostPolicy.notesAccessProbeArguments, socketURL: socketURL,
-                              descriptors: Array(repeating: null.fileDescriptor, count: 3), replyTimeoutSeconds: 2)
+                              descriptors: Array(repeating: null.fileDescriptor, count: 3), replyTimeoutSeconds: 2, expectedPeer: expectedPeer)
         switch status {
         case 0: return true
         case 1: return false
@@ -323,7 +334,7 @@ public enum CapabilityHostClient {
     }
 
     public static func capture(arguments: [String], socketURL: URL = CapabilityHostPaths.socket,
-                               replyTimeoutSeconds: Int? = nil) throws -> CapturedCommand {
+                               replyTimeoutSeconds: Int? = nil, expectedPeer: pid_t? = nil) throws -> CapturedCommand {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("notescli-host-capture-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -347,7 +358,7 @@ public enum CapabilityHostClient {
         }
         let status = try run(arguments: arguments, socketURL: socketURL,
                              descriptors: [input.fileDescriptor, output.fileDescriptor, error.fileDescriptor],
-                             replyTimeoutSeconds: replyTimeoutSeconds)
+                             replyTimeoutSeconds: replyTimeoutSeconds, expectedPeer: expectedPeer)
         try output.synchronize()
         try error.synchronize()
         return CapturedCommand(exitCode: status, stdout: try Data(contentsOf: outputURL),

@@ -1,6 +1,7 @@
 import Foundation
 import NotesCore
 import NotesHost
+import NotesMCP
 import NotesSafety
 import Security
 
@@ -16,10 +17,11 @@ struct MCPHTTPConfiguration: Codable {
     var tailscaleIPs: [String]
     var readOnly: Bool
     var allowNative: Bool
+    var mode: MCPToolMode = .advanced
     var writeFolders: String?
 
     private enum CodingKeys: String, CodingKey {
-        case version, host, port, path, token, tailscaleHostname, tailscaleIPs, readOnly, allowNative, writeFolders
+        case version, host, port, path, token, tailscaleHostname, tailscaleIPs, readOnly, allowNative, writeFolders, mode
     }
 
     init(token: String, tailscaleHostname: String, tailscaleIPs: [String], readOnly: Bool, allowNative: Bool,
@@ -46,6 +48,7 @@ struct MCPHTTPConfiguration: Codable {
         tailscaleIPs = try values.decodeIfPresent([String].self, forKey: .tailscaleIPs) ?? []
         readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
         allowNative = try values.decodeIfPresent(Bool.self, forKey: .allowNative) ?? false
+        mode = try values.decodeIfPresent(MCPToolMode.self, forKey: .mode) ?? .advanced
         writeFolders = try values.decodeIfPresent(String.self, forKey: .writeFolders)
     }
 
@@ -95,7 +98,8 @@ enum TailscaleMCP {
     }
 
     static func install(executable: String, readOnly: Bool, allowNative: Bool,
-                        writeFolders: String?) throws -> MCPHTTPConfiguration {
+                        writeFolders: String?, mode: MCPToolMode = .advanced) throws -> MCPHTTPConfiguration {
+        try HostInstallation.requireAccountHome()
         guard CapabilityHostClient.isAvailable() else {
             throw NotesError("capability_host_required", "Install and open Notes CLI before publishing MCP.",
                              hint: "Run 'notescli onboard'.")
@@ -121,6 +125,7 @@ enum TailscaleMCP {
         config.tailscaleIPs = tailscale.ips
         config.readOnly = readOnly
         config.allowNative = allowNative
+        config.mode = mode
         if let writeFolders {
             if writeFolders.isEmpty {
                 config.writeFolders = nil
@@ -162,6 +167,7 @@ enum TailscaleMCP {
     }
 
     static func uninstall(keepConfig: Bool = false) throws -> String {
+        try HostInstallation.requireAccountHome()
         let config = try? loadConfiguration()
         var result = "removed"
         if let binary = tailscaleBinary() {
@@ -213,6 +219,7 @@ enum TailscaleMCP {
             "endpoint": config?.endpoint ?? NSNull(),
             "read_only": config?.readOnly ?? false,
             "allow_native": config.map { $0.allowNative || !$0.readOnly } ?? false,
+            "mode": config?.mode.rawValue as Any? ?? NSNull(),
             "write_folders": config?.writeFolders ?? NSNull(),
         ]
     }

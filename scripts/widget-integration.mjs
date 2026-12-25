@@ -7,12 +7,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { runFixture } from './widget-browser.mjs';
 
 const cli = process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL('../.build/debug/notescli', import.meta.url));
-const browser = [process.env.CHROMIUM, '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium'].find(p => p && existsSync(p));
-if (!browser) throw Error('Set CHROMIUM to an installed Chromium browser.');
 if (!existsSync(cli)) throw Error(`Missing notescli executable: ${cli}`);
 
 const base = join(tmpdir(), 'opencode');
@@ -190,32 +188,10 @@ try {
     const file = join(dir, 'host.html');
     const fixture = JSON.stringify(data).replaceAll('<', '\\u003c');
     writeFileSync(file, `<!doctype html><meta charset="utf-8"><iframe width="1150" height="760"></iframe>
-      <script>(${exercise})(${fixture}).catch(e => document.body.textContent = 'FAIL ' + e.message)</script>`);
-    const headless = spawn(resolve(browser), ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-      '--disable-background-networking', '--disable-sync', '--disable-extensions', '--disable-component-update', '--use-mock-keychain',
-      '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://offline.invalid', '--proxy-bypass-list=<-loopback>',
-      '--user-data-dir=' + join(dir, readOnly ? 'reader' : 'writer'), '--window-size=1200,840',
-      '--virtual-time-budget=12000', '--dump-dom', pathToFileURL(file).href],
-      { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000, killSignal: 'SIGKILL' });
-    stopWithParent(headless);
-    // Edge can stay open after a complete dump, even after SIGTERM. Only stop
-    // our isolated browser once a final result and the closing tag are present.
-    let stdout = '', closeTimer, forceTimer, stopped = false, forced = false;
-    headless.stdout.setEncoding('utf8').on('data', chunk => {
-      stdout += chunk;
-      if (!closeTimer && /<body>(?:PASS|FAIL)[^<]*<\/body>\s*<\/html>/.test(stdout)) {
-        closeTimer = setTimeout(() => {
-          stopped = headless.kill();
-          if (stopped) forceTimer = setTimeout(() => { forced = headless.kill('SIGKILL'); }, 2000);
-        }, 1000);
-      }
-    });
-    const [code, signal] = await once(headless, 'close');
-    clearTimeout(closeTimer);
-    clearTimeout(forceTimer);
-    const report = stdout.match(/<body>((?:PASS|FAIL)[^<]*)<\/body>/)?.[1];
-    assert.equal(report, 'PASS', report || `Browser exited with ${signal || code} without a widget result`);
-    assert(code === 0 || (stopped && signal === 'SIGTERM') || (forced && signal === 'SIGKILL'), `Browser exited with ${signal || code}`);
+      <script>(${exercise})(${fixture}).then(() => reportFixture(document.body.textContent),
+        e => reportFixture('FAIL ' + e.message))</script>`);
+    const report = await runFixture(file, readOnly ? 'reader' : 'writer');
+    assert.equal(report, 'PASS', report);
     assert.deepEqual(JSON.parse(readFileSync(join(dir, '.notescli-fake/searches.json'), 'utf8')), { [saved.name]: saved.query });
     console.log('PASS', readOnly ? 'read-only: reopen saved search' : 'write: review, confirm, reload, save search');
   }

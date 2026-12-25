@@ -1,11 +1,9 @@
 // node scripts/widget-test.mjs. Uses an installed Chromium browser with a disposable
 // profile, a local HTML file and the fictional host in widget-demo.mjs.
-import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { runFixture } from './widget-browser.mjs';
 import { demo } from './widget-demo.mjs';
 
 async function assertions() {
@@ -217,22 +215,16 @@ async function assertions() {
   }
 }
 
-const browser = [process.env.CHROMIUM, '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/chromium'].find(p=>p && existsSync(p));
-if (!browser) throw Error('Set CHROMIUM to an installed Chromium browser.');
 const base = join(tmpdir(),'opencode');
 const dir = mkdtempSync(join(existsSync(base)?base:tmpdir(),'notes-widget-'));
 const file = join(dir,'test.html');
 try {
-  writeFileSync(file,demo()+`<script>addEventListener('load',${assertions})</script>`);
-  const cases = await Promise.allSettled(['','readonly','legacy','folders=Travel','phone','incomplete','nopolicy','move'].map(async(query,i)=>{
-    const {stdout} = await promisify(execFile)(browser,['--headless','--no-first-run','--no-default-browser-check',
-      '--disable-background-networking','--disable-sync','--disable-extensions','--window-size=1200,840',
-      '--user-data-dir='+join(dir,'browser-'+i),'--virtual-time-budget=12000','--dump-dom',pathToFileURL(file).href+'?'+query],
-      {maxBuffer:4*1024*1024,timeout:30000});
-    const report=stdout.match(/<body>(WIDGET_(?:PASS|FAIL)[^<]*)<\/body>/)?.[1];
-    console.log(query||'workspace',report||'No test result');
-    if (!report?.startsWith('WIDGET_PASS')) process.exitCode=1;
-  }));
-  for (const result of cases) if (result.status==='rejected') throw result.reason;
+  writeFileSync(file,demo()+`<script>addEventListener('load',()=>(${assertions})()
+    .then(()=>reportFixture(document.body.textContent),e=>reportFixture('WIDGET_FAIL '+e.message)))</script>`);
+  const cases = ['', 'readonly', 'legacy', 'folders=Travel', 'phone', 'incomplete', 'nopolicy', 'move'];
+  for (const [i, query] of cases.entries()) {
+    const report = await runFixture(file, 'browser-' + i, query);
+    console.log(query || 'workspace', report);
+    if (!/^WIDGET_PASS [1-9]\d* checks$/.test(report)) process.exitCode = 1;
+  }
 } finally { rmSync(dir,{recursive:true,force:true,maxRetries:3}); }
